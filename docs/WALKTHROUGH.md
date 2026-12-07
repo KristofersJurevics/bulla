@@ -1,6 +1,6 @@
 # Walkthrough
 
-A guided tour for someone reading the code for the first time, or preparing to talk about it.
+A guided tour for someone reading the code for the first time, or preparing to talk about it. Phase 4 items are 15 to 20 in the tour and questions 26 to 36.
 
 ## File tour, in reading order
 
@@ -51,6 +51,12 @@ A guided tour for someone reading the code for the first time, or preparing to t
     - `MockLLM`: the gullible model the eval and demo attack with.
 13. **`bulla/gateway.py`**: `sign_http` and `Gateway.authenticate` (what is inside the signature), then `handle`.
 14. **`bulla/rag.py`** and **`bulla/evalai.py`**: ingest and ask; the corpus generator, the metrics, and the eight injection cases.
+15. **`bulla/kms.py`** (Phase 4): read the module docstring, then `KeyProvider.wrap` and `unwrap` (the shared envelope: a random key goes to the provider, the KDK never does). Each provider is then about 40 lines: the exact call it makes and how its errors are mapped. `from_options` explains why endpoints never come from `keyring.sealed`.
+16. **`bulla/keyring.py`** again: `open_sealed` now has three paths (shares, provider alone, shares plus provider), and `kms_wrap` and `dual_wrap` say when each can be created. Then `hufu.init` and `hufu.unseal_auto`.
+17. **`bulla/khipu.py`** again: `stage`, `sync` and `_commit_batch` are the group commit. Read `sync` for the leader election and the bounded wait, and `_commit_batch` for the order: flush the buffer, start the vault commit, fsync, wait for both, sign one head, then wake the waiters. `vault.py` `stage` and `flush` are the other half.
+18. **`bulla/normalize.py`** and `Detector._scan_normalized`: the rewrites, the span map back to the original text, and the windows that keep the second scan cheap.
+19. **`bulla/metrics.py`**, `Gateway.readiness` and `handle`, the `serve` command in `cli.py`, then `Dockerfile` and `deploy/kubernetes/bulla.yaml`.
+20. **`tests/fakes.py`** and **`bulla/devtransit.py`**: what "mocked" means for each provider, so you can judge how close the fakes are to the real services.
 
 ## Likely interview questions
 
@@ -156,9 +162,44 @@ On the configured types in the formats the detector handles, the eval searches e
 **25. What would you change to put this in front of a real production model?**
 ML NER behind the same `Detector` interface for names and addresses; streaming with a hold-back buffer long enough to cover the longest token; group commit and batched vault inserts for the cold path; Ed25519 caller keys; record-level ownership in policy; the gateway as a TLS service with persistent nonces; and an alias mode (`[PAN_1]` per conversation) to cut prompt tokens, with the full token kept server side.
 
+### Phase 4: KMS, performance, obfuscation, ops
+
+**26. What does "bring your own KMS" actually put in the KMS?**
+One random 32-byte key per wrap, never the KDK and never data. BULLA encrypts the KDK locally with AES-256-GCM under that random key, with the slot's AAD (which wrap, which set id), and asks the provider to wrap the random key. So the provider is in the unseal path, but it never sees the keyring, the KEKs or a single value, and the binding to the slot does not depend on whether the provider supports context. AWS gets an encryption context anyway, so CloudTrail shows which slot was opened.
+
+**27. Auto mode means the KMS alone can unseal. Did you just undo Phase 2?**
+For that path, yes, and I say so. Auto mode trades "three custodians must show up" for "whoever controls this KMS key's Decrypt permission can unseal", which is what Vault and OpenBao auto-unseal also trade. It is what a pod restart needs. If that is not acceptable, dual mode puts the custody wrap itself behind the provider, so a normal unseal needs the share quorum and the KMS. The recovery set stays independent in both modes, so a lost cloud account or a dead HSM is a break-glass event, not data loss.
+
+**28. Why can dual mode only be chosen at init?**
+Because the KDK does not change when you enroll a provider. If a plain custody wrap had ever been written, anyone holding an old copy of `keyring.sealed` and three shares could open the same KDK without the provider. Making dual mode an init option means no plain custody wrap ever exists. Adding it later would need a new KDK, which needs both root keys, which means a ceremony with both quorums. That is a real feature for later, not a flag.
+
+**29. The provider's settings are in `keyring.sealed`. Why not read the Vault address from there?**
+Because that file is on the same disk an attacker can edit, and the Vault token travels in a header. If the address came from the file, an attacker could point it at their own server and collect the token. Endpoints come from flags or the environment, the stored reference is only compared against them, and plain http is refused except to loopback.
+
+**30. Which providers did you test against the real service?**
+None. Every provider is tested against a local fake that follows the real request and response shapes (the Transit fake is a real HTTP server on loopback), and with the optional SDKs installed, the AWS path also runs through botocore's Stubber, which validates parameters against the real KMS service model, and the Azure and PKCS#11 call names are checked against the installed SDKs. That catches shape mistakes, not IAM policy, network, or quota behaviour. The live PKCS#11 test is written and skipped because SoftHSM2 was not installable offline on this machine.
+
+**31. What does group commit change about durability?**
+Nothing about the guarantee: an operation is acknowledged only after the fsync that covers its ledger entry (and the SQLite commit that covers its vault row) has returned. What changes is that several operations share one fsync. The test spies on `os.fsync`, records how far the log had been staged when each fsync started, and asserts at every acknowledgment that a completed fsync covers it. Under the old code a crash could lose at most the operation in flight; under the new code it can lose at most the operations in the batch in flight, and none of them were acknowledged.
+
+**32. Group commit made concurrent tokenize 8 to 17 times faster. Why did single-threaded tokenize barely move?**
+Because with one writer there is nobody to share an fsync with, and the lone writer is never made to wait. The only change on that path is that the SQLite commit for the vault row now runs on a helper thread while the ledger fsyncs, instead of after it. On this laptop that moved tokenize p50 from about 2.5 to 2.3 ms when the disk was quiet, and not at all when fsyncs were slow (both runs then sat near 6 ms): two flushes to the same SSD still mostly queue behind each other. The gains are where requests overlap: 16 threads went from about 140 to 1,100 to 2,450 tokenize/s, a 10-record gate request from 36 ms to 2.5 to 4.4 ms, and a cold 3 KB redaction from about 430 ms to 20 to 35 ms, because one prompt's 64 new tokens now share one commit instead of paying 64.
+
+**33. How did you keep the obfuscation pass from flagging everything?**
+It never decides anything. It only rewrites shapes (spelled digits, dotted groups, fullwidth digits, "at ... dot") into forms the existing detectors already handle, and the existing validators still decide: Luhn and network prefix for cards, area, group and serial rules for SSNs, mod-97 for IBANs, a known TLD for emails. Several rules are deliberately narrow: groups of one digit are not joined (OIDs, counts), commas and colons are not separators (amounts, times), "at ... dot" needs brackets, a mailbox-like local part, or a mail word in the same clause. I measured the hard negatives before and after on two corpora.
+
+**34. Your Phase 4 obfuscation corpus scores well. Why should I believe it?**
+You should believe it less than the number suggests: I wrote it after seeing what Phase 3 missed, so it is not held out. What I think is worth reading are the misses that remain (13-digit cards whose last group has one digit, look-alike letters when they outnumber the real digits, an SSN with no keyword) and the dotted "cards" in the Phase 3 corpus that fail Luhn, which the pass correctly does not catch even though the old label calls them cards.
+
+**35. Why is readiness separate from liveness?**
+A sealed BULLA is healthy but useless: the process is fine, it just cannot decrypt or sign. Liveness says "do not kill me"; readiness says "do not send me traffic". If readiness failed liveness too, Kubernetes would restart a pod that is waiting for custodians, forever. With auto-unseal, a restart is exactly how it recovers, so that choice is per deployment.
+
+**36. Why one replica and `Recreate`?**
+The ledger has one writer. Two pods on the same volume would fork it, and a rolling update briefly runs two pods. One replica with Recreate means a short gap during deploys. Scaling out needs a ledger that can take writes from several nodes (a sequencer, or per-node logs merged under one tree), which is a different design.
+
 ## Extension exercises
 
-1. **Group commit.** Batch ledger fsyncs across requests: queue entries, flush every 2 ms or 64 entries, whichever comes first, and only return receipts after the flush. Then re-measure p99 against the 5 ms tokenize target, and explain what changes about the durability guarantee.
+1. **Group commit, measured on your disk.** Run `python -m bulla bench` on two different machines (an NVMe laptop and a cloud VM with network storage). Plot mean batch size against threads. Where does throughput stop scaling, and is it the fsync, the GIL, or the ledger lock?
 2. **Keyed-HMAC join tokens.** Add a third mode that returns `HMAC(tenant_join_key, value)`, so analytics can join on PAN without detokenizing. Things to decide:
    - Should this mode be allowed to detokenize at all? (It should not.)
    - How should it be versioned?
@@ -171,3 +212,5 @@ ML NER behind the same `Detector` interface for names and addresses; streaming w
 8. **Streaming.** Support `stream: true` with a hold-back buffer: release text only once no token or sensitive value could still be forming at the end of the buffer. What is the minimum buffer, and what does it do to time-to-first-token?
 9. **NER plug-in.** Add a second detector behind the same `Match` interface (any offline NER model) and rerun `eval-ai`. Add names and addresses to the corpus and report how precision changes on the hard negatives.
 10. **Record ownership.** Add a rule property that limits reveal to tokens linked to the subject of the request (for example the customer id the ticket names). Where does the link come from, and who can forge it?
+11. **Rewrap for dual mode.** Add a ceremony command that takes both quorums at once, generates a new KDK, re-encrypts the keyring and writes fresh custody (dual) and recovery wraps. What has to happen to old copies of `keyring.sealed`, and how would you prove to an auditor that the old KDK is gone?
+12. **GCP Cloud KMS provider.** Add it behind the same `KeyProvider` interface. Which of its features map to the encryption context, and what does its key version naming change about unwrap after rotation?

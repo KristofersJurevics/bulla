@@ -15,6 +15,14 @@ Built-in entity types (type -> policy class):
                    key blocks, and "keyword: value" where the value has enough
                    entropy (or, after a password keyword, is not a plain word)
 
+Phase 4: with "normalize" on (the default), a second pass runs the same
+detectors over a normalized copy of the text (normalize.py: spelled-out
+digits, unusual separators, Unicode digits, homoglyphs, zero-width characters,
+"name at example dot com") and maps any new match back to its original span.
+The validators are unchanged, so a dotted 16-digit string still has to pass
+Luhn and a network prefix. The same pass adds one context rule: 10 bare
+NANP digits after a phone word (call, phone, tel, mobile, ...).
+
 Config adds custom regex entities (MRN-style) and dictionary entities.
 Overlaps go to the higher priority, then the longer match. The detector returns
 spans only; tokenizing them is the firewall's job.
@@ -25,8 +33,11 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+
+from .normalize import normalize
 
 CONFIG_FILE = "firewall.json"
 TYPE_RE = re.compile(r"^[A-Z][A-Z0-9]{1,15}(?:_[A-Z][A-Z0-9]{0,14})?$")
@@ -135,6 +146,9 @@ _SECRET_CTX = re.compile(
     r"(?P<sep>[\"']?\s*(?:[:=]|=>|:=|\bis\b)\s*[\"']?|\s+)"
     r"(?P<val>[A-Za-z0-9/+_=.~!@#$%^&*-]{6,200})")
 _PW_KW = re.compile(r"(?i)^(?:" + _PW_WORDS + r")$")
+_PHONE_BARE = re.compile(r"(?<![\w+])(?:\+?1)?([2-9]\d{2})([2-9]\d{2})(\d{4})(?![\w-])")
+_PHONE_CTX = re.compile(r"(?i)\b(?:phone|tel|telephone|call|called|mobile|cell|fax|whatsapp|sms|text|ph)\b\W{0,3}"
+                        r"(?:\w+\W{1,3}){0,3}$")
 
 
 class Detector:
@@ -157,7 +171,7 @@ class Detector:
         if c and c.get("version", 1) != 1:
             raise ConfigError("config needs \"version\": 1")
         extra = set(c) - {"version", "description", "builtins", "custom", "dictionaries",
-                          "secret_min_entropy", "reuse_tokens"}
+                          "secret_min_entropy", "reuse_tokens", "normalize"}
         if extra:
             raise ConfigError(f"unknown top-level keys: {sorted(extra)}")
         types: dict[str, dict] = {}
@@ -198,8 +212,11 @@ class Detector:
         reuse = c.get("reuse_tokens", True)
         if not isinstance(reuse, bool):
             raise ConfigError("reuse_tokens must be true or false")
+        norm = c.get("normalize", True)
+        if not isinstance(norm, bool):
+            raise ConfigError("normalize must be true or false")
         return {"types": types, "enabled": [t for t, v in types.items() if v["enabled"]],
-                "secret_min_entropy": float(ent), "reuse_tokens": reuse}
+                "secret_min_entropy": float(ent), "reuse_tokens": reuse, "normalize": norm}
 
     @staticmethod
     def _new_type(e, types, i, what, allowed) -> str:
@@ -247,8 +264,37 @@ class Detector:
             slot["hint"] = opts["hint"]
 
     # --- scanning --------------------------------------------------------------
-    def scan(self, text: str) -> list[Match]:
-        """Non-overlapping matches, in text order."""
+    def scan(self, text: str, normalize_pass: bool | None = None) -> list[Match]:
+        """Non-overlapping matches, in text order. The normalized pass (Phase 4)
+        only adds matches that do not overlap one found in the text as written."""
+        taken = self._scan(text)
+        if normalize_pass is None:
+            normalize_pass = self.cfg["normalize"]
+        if not normalize_pass:
+            return taken
+        extra = self._scan_normalized(text, taken)
+        return sorted(taken + extra, key=lambda m: m.start) if extra else taken
+
+    def _scan_normalized(self, text: str, taken: list[Match]) -> list[Match]:
+        nt = normalize(text)
+        cands = []
+        for lo, hi in nt.windows(text):
+            cands += [Match(m.type, m.cls, m.start + lo, m.end + lo, m.raw, m.norm, m.priority)
+                      for m in self._scan(nt.text[lo:hi])]
+        if self.types["PHONE"]["enabled"]:
+            spec = self.types["PHONE"]
+            for m in _PHONE_BARE.finditer(nt.text):
+                if _PHONE_CTX.search(nt.text, max(0, m.start() - 40), m.start()):
+                    cands.append(self._mk("PHONE", spec, m.start(), m.end(), m.group(), "+1" + "".join(m.groups())))
+        out: list[Match] = []
+        for m in sorted(cands, key=lambda m: (-m.priority, -(m.end - m.start), m.start)):
+            s, e = nt.span(m.start, m.end)
+            if any(s < o.end and o.start < e for o in taken + out):
+                continue
+            out.append(Match(m.type, m.cls, s, e, text[s:e], m.norm, m.priority))
+        return out
+
+    def _scan(self, text: str) -> list[Match]:
         cands: list[Match] = []
         on = self.types
         for t, spec in on.items():
@@ -274,6 +320,11 @@ class Detector:
         return taken
 
     def _mk(self, t, spec, s, e, raw, norm, prio=None) -> Match:
+        if not norm.isascii():
+            # Python's \d also matches Devanagari, Arabic-Indic and fullwidth digits.
+            # Keep the tokenized value canonical so the same SSN gets the same token.
+            norm = "".join(str(unicodedata.decimal(ch)) if unicodedata.decimal(ch, None) is not None else ch
+                           for ch in norm)
         return Match(t, spec["cls"], s, e, raw, norm, spec["priority"] if prio is None else prio)
 
     def _pan(self, text, spec):

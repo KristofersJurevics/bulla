@@ -4,6 +4,11 @@ A Bulla object only exists unsealed. Get one from `Bulla.init` (first run) or
 `Bulla.open` (custodian quorum, or break-glass with the recovery quorum).
 `seal()` logs the event and wipes the keyring.
 
+Phase 4: tokenize and detokenize stage their vault record and ledger entry and
+return only after the group commit that covers them (khipu.py). With
+`defer=True` the caller batches several operations and calls `commit()` once
+before acknowledging any of them; the firewall does this per prompt.
+
 `detokenize` here is the in-process primitive. The authorization boundary is
 KAUTILYA (kautilya.Gate); the CLI only reaches detokenize through the gate.
 """
@@ -18,8 +23,9 @@ from pathlib import Path
 
 from . import hufu
 from .ff1 import FF1, FF1Error
-from .keyring import Keyring, Sealed, UnknownKeyVersion
+from .keyring import Keyring, KeyringError, Sealed, UnknownKeyVersion
 from .khipu import Khipu
+from .metrics import Metrics
 from .vault import TokenNotFound, Vault, VaultIntegrityError
 
 ALG_VAULT = "vault/aes-256-gcm"
@@ -50,47 +56,80 @@ class Bulla:
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
         self.keyring = keyring
+        self.metrics = Metrics()
         self.vault = Vault(self.home / "vault.db", self.keyring)
         self.ledger = Khipu(self.home / "khipu.jsonl", self.keyring, durable=durable)
+        # Batched vault inserts commit in parallel with the ledger fsync.
+        self.ledger.hooks.append(self.vault.flush)
+        self.ledger.on_batch = self._on_batch
+        self.metrics.gauge("bulla_sealed", "1 if the keyring is sealed (break-glass expiry included).",
+                           lambda: 1 if self.keyring.sealed else 0)
+        self.metrics.gauge("bulla_ledger_entries", "Entries in the KHIPU ledger.", lambda: len(self.ledger.leaves))
         if keyring.generation < self.ledger.kr_gen:
             self.close()
             raise KeyringRollback(f"keyring.sealed is generation {keyring.generation}, the ledger has "
                                   f"seen generation {self.ledger.kr_gen}: an older keyring was restored")
 
     # --- custody lifecycle --------------------------------------------------
+    def _on_batch(self, n: int, seconds: float) -> None:
+        self.metrics.observe("bulla_ledger_batch_entries", n)
+        self.metrics.observe("bulla_ledger_commit_seconds", seconds)
+
     @classmethod
     def init(cls, home: Path | str, t: int = 3, n: int = 5, rt: int = 4, rn: int = 5,
-             durable: bool = True) -> tuple["Bulla", hufu.InitResult]:
-        """Create custody (shares, sealed keyring) and write the ledger's genesis entry."""
-        res = hufu.init(Path(home), t, n, rt, rn)
+             durable: bool = True, provider=None, provider_mode: str | None = None
+             ) -> tuple["Bulla", hufu.InitResult]:
+        """Create custody (shares, sealed keyring) and write the ledger's genesis entry.
+        Phase 4: optionally enroll a key provider (auto or dual, see hufu.init)."""
+        res = hufu.init(Path(home), t, n, rt, rn, provider=provider, provider_mode=provider_mode)
         b = cls(home, durable, res.keyring)
         sets = res.manifest["sets"]
+        extra = {"key_provider": {"mode": provider_mode, **provider.ref()}} if provider is not None else {}
         b.ledger.append("init", custody={k: sets["custody"][k] for k in ("set_id", "t", "n")},
                         recovery={k: sets["recovery"][k] for k in ("set_id", "t", "n")},
                         ledger_key_fp=res.ledger_key_fp, manifest=res.manifest_sha256,
-                        kr_gen=res.keyring.generation, outcome="ok")
+                        kr_gen=res.keyring.generation, outcome="ok", **extra)
         return b, res
 
     @classmethod
     def open(cls, home: Path | str, shares: list, durable: bool = True, *, breakglass: bool = False,
-             reason: str | None = None, ttl: float | None = None, clock=time.time) -> "Bulla":
+             reason: str | None = None, ttl: float | None = None, clock=time.time,
+             provider=None) -> "Bulla":
         """Unseal with t custodian shares, or break-glass with the recovery quorum.
         Break-glass is written to KHIPU before this returns; if that write fails,
-        the keyring is wiped and nothing is handed out."""
+        the keyring is wiped and nothing is handed out.
+        Phase 4: with a key provider and no shares, auto-unseal through the kms
+        wrap; with shares and a provider, open a custody wrap enrolled in dual mode."""
         home = Path(home)
         if breakglass and not (reason and reason.strip()):
             raise ValueError("break-glass needs a reason; it is written to the ledger")
+        auto = provider is not None and not shares and not breakglass
+        dual = False
+        if provider is not None and not auto and not breakglass:
+            try:
+                wraps = json.loads((home / hufu.KEYRING).read_text(encoding="utf-8"))["wraps"]
+                dual = "outer" in wraps.get("custody", {})
+            except (OSError, ValueError, KeyError):
+                dual = False
         try:
-            kr, used = hufu.unseal(home, [Path(p) for p in shares], breakglass=breakglass,
-                                   ttl=ttl, clock=clock)
-        except hufu.ShareError as exc:
+            if auto:
+                kr, used = hufu.unseal_auto(home, provider, clock=clock)
+            else:
+                kr, used = hufu.unseal(home, [Path(p) for p in shares], breakglass=breakglass,
+                                       ttl=ttl, clock=clock, provider=None if breakglass else provider)
+        except (hufu.ShareError, KeyringError) as exc:
+            if isinstance(exc, KeyringError) and not auto:
+                raise
             # No signing key yet, so the failure is queued and signed into KHIPU by
-            # the next successful unseal.
+            # the next successful unseal. An auto-unseal failure is queued the same way.
             with open(home / ATTEMPTS, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                    "path": "breakglass" if breakglass else "custody",
-                                    "error": type(exc).__name__, "bad": exc.bad,
-                                    "presented": len(shares)}) + "\n")
+                                    "path": "kms" if auto else "breakglass" if breakglass else "custody",
+                                    "error": type(exc).__name__, "bad": getattr(exc, "bad", []),
+                                    "presented": len(shares),
+                                    **({"provider": f"{provider.name}:{provider.key}"} if auto else {})}) + "\n")
+            if auto:
+                raise hufu.ShareError(f"auto-unseal failed: {exc}", []) from None
             raise
         try:
             b = cls(home, durable, kr)
@@ -103,6 +142,11 @@ class Bulla:
             if breakglass:
                 b.ledger.append("breakglass", custodians=used, reason=reason.strip(),
                                 expires=round(kr.expires_at - clock(), 3), outcome="ok")
+            elif auto:
+                b.ledger.append("unseal", custodians=[], provider=used[0], via="kms-auto", outcome="ok")
+            elif dual:
+                b.ledger.append("unseal", custodians=used, provider=f"{provider.name}:{provider.key}",
+                                via="kms-dual", outcome="ok")
             else:
                 b.ledger.append("unseal", custodians=used, outcome="ok")
         except BaseException:
@@ -117,20 +161,40 @@ class Bulla:
         self.close()
 
     def close(self) -> None:
-        self.keyring.wipe()
-        self.vault.close()
-        self.ledger.close()
+        healthy = self.ledger.broken is None
+        try:
+            if healthy and not self.keyring.sealed:
+                self.commit()   # nothing staged is left behind unsigned
+        finally:
+            self.keyring.wipe()
+            # After a failed commit, staged rows were never acknowledged: drop them.
+            self.vault.close(flush=healthy)
+            self.ledger.close()
+
+    def commit(self) -> None:
+        """Make everything staged so far durable (vault rows and ledger entries).
+        Acknowledge deferred operations only after this returns."""
+        self.ledger.sync()
+        self.vault.flush()
+
+    def enroll_provider(self, provider) -> dict:
+        """Phase 4: add an auto-unseal wrap for a key provider and log it."""
+        info = self.keyring.enroll_provider(provider)
+        self.ledger.append("key-provider", **info, kr_gen=self.keyring.generation, outcome="ok")
+        return info
 
     # --- tokenize ---------------------------------------------------------
     def tokenize(self, value: str, tenant: str = "demo", mode: str = "vault",
-                 cls: str = "generic", **ctx) -> tuple[str, dict]:
+                 cls: str = "generic", defer: bool = False, **ctx) -> tuple[str, dict]:
         """`cls` is the token class (pan, email, ...) KAUTILYA policies match on.
-        `ctx` (for example via=firewall) goes into the ledger entry."""
+        `ctx` (for example via=firewall) goes into the ledger entry. With `defer`
+        the token is not durable until `commit()`; do not hand it out before."""
+        t0 = time.perf_counter()
         kv = self.keyring.active_version
         commit = self.keyring.commitment(tenant, value)
         if mode == "vault":
             token = new_vault_token()
-            self.vault.seal(token, tenant, ALG_VAULT, value)
+            self.vault.stage(self.vault.seal_record(token, tenant, ALG_VAULT, value))
             alg = ALG_VAULT
         elif mode == "ff1":
             if not value.isdigit():
@@ -139,16 +203,21 @@ class Bulla:
             alg = ALG_FF1
         else:
             raise ValueError(f"unknown mode {mode!r}")
-        receipt = self.ledger.append("tokenize", tenant=tenant, token=token, alg=alg, kv=kv,
-                                     cls=cls, commit=commit, outcome="ok", **ctx)
+        receipt = self.ledger.stage("tokenize", tenant=tenant, token=token, alg=alg, kv=kv,
+                                    cls=cls, commit=commit, outcome="ok", **ctx)
+        if not defer:
+            self.ledger.sync(receipt["seq"])
+            self.metrics.observe("bulla_op_seconds", time.perf_counter() - t0, "tokenize")
+        self.metrics.inc("bulla_tokenize_total", mode, "ok")
         return token, receipt
 
     # --- detokenize -------------------------------------------------------
     def detokenize(self, token: str, tenant: str = "demo", key_version: int | None = None,
-                   **ctx) -> tuple[str, dict]:
+                   defer: bool = False, **ctx) -> tuple[str, dict]:
         """Vault tokens carry their key version in the record. FF1 tokens cannot
         carry metadata without breaking the format, so the caller supplies the
         version (default: active). `ctx` (caller, decision seq) goes into the ledger."""
+        t0 = time.perf_counter()
         try:
             if token.startswith(TOKEN_PREFIX):
                 value, rec = self.vault.open(token, tenant)
@@ -168,9 +237,14 @@ class Bulla:
         except (VaultIntegrityError, TokenNotFound, UnknownKeyVersion, FF1Error, CommitmentMismatch) as exc:
             # Failures are evidence too: they go in the ledger before the error surfaces.
             self.ledger.append("detokenize", tenant=tenant, token=token, outcome=type(exc).__name__, **ctx)
+            self.metrics.inc("bulla_detokenize_total", type(exc).__name__)
             raise
-        receipt = self.ledger.append("detokenize", tenant=tenant, token=token, alg=alg, kv=kv,
-                                     commit=commit, outcome="ok", **ctx)
+        receipt = self.ledger.stage("detokenize", tenant=tenant, token=token, alg=alg, kv=kv,
+                                    commit=commit, outcome="ok", **ctx)
+        if not defer:
+            self.ledger.sync(receipt["seq"])
+            self.metrics.observe("bulla_op_seconds", time.perf_counter() - t0, "detokenize")
+        self.metrics.inc("bulla_detokenize_total", "ok")
         return value, receipt
 
     # --- key versions -----------------------------------------------------

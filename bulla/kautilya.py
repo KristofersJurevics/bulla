@@ -46,6 +46,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -223,6 +224,10 @@ class Gate:
             self.policy_problem = str(exc)
         self.nonces: dict[tuple[str, str], int] = {}
         self.usage: dict[tuple[str, str], deque] = {}
+        # Phase 4: the gateway serves requests concurrently. Replay and rate state
+        # are decided and logged under one lock, so two requests cannot both
+        # spend the last unit of a budget.
+        self._lock = threading.Lock()
         self._seed_state()
 
     def _seed_state(self) -> None:
@@ -362,30 +367,51 @@ class Gate:
             return False, "approval signature invalid"
         return True, ""
 
-    def evaluate(self, req: dict) -> Decision:
-        """Decide and log the decision to KHIPU. Nothing is detokenized here."""
-        d, info = self.decide(req)
-        r = self.b.ledger.append("decision", effect="allow" if d.allow else "deny", rule=d.rule,
-                                 reason=d.reason, records=d.records, outcome="allow" if d.allow else "deny",
-                                 **info)
+    def _stage_decision(self, req: dict) -> Decision:
+        with self._lock:
+            d, info = self.decide(req)
+            r = self.b.ledger.stage("decision", effect="allow" if d.allow else "deny", rule=d.rule,
+                                    reason=d.reason, records=d.records, outcome="allow" if d.allow else "deny",
+                                    **info)
         d.seq = r["seq"]
+        m = getattr(self.b, "metrics", None)
+        if m is not None:
+            m.inc("bulla_policy_decisions_total", "allow" if d.allow else "deny", d.rule)
+        return d
+
+    def evaluate(self, req: dict) -> Decision:
+        """Decide and log the decision to KHIPU. Nothing is detokenized here.
+        Returns once the decision is durable."""
+        d = self._stage_decision(req)
+        self.b.ledger.sync(d.seq)
         return d
 
     def detokenize(self, req: dict) -> Decision:
         """Evaluate, then (on allow) detokenize each token. Per-token failures are
         reported by exception name; they are already in the ledger. A rule with
-        "reveal": "last4" returns masked values; the ledger entry says so."""
-        d = self.evaluate(req)
-        if d.allow:
-            extra = {"reveal": d.reveal} if d.reveal != "full" else {}
-            if "tool" in req:
-                extra["tool"] = req["tool"]
-            for tok in dict.fromkeys(req["tokens"]):
-                try:
-                    v, _ = self.b.detokenize(tok, req["tenant"], caller=req["caller"], decision=d.seq, **extra)
-                    d.values[tok] = mask(v, d.reveal)
-                except Exception as exc:  # noqa: BLE001  (logged by core.detokenize)
-                    d.values[tok] = {"error": type(exc).__name__}
+        "reveal": "last4" returns masked values; the ledger entry says so.
+
+        The decision is in the ledger (in order, before any detokenize entry that
+        cites it) before anything is decrypted. Phase 4 makes the decision and every
+        detokenize entry durable in one group commit, and nothing is returned
+        before that commit: a 150-record request costs one fsync, not 151."""
+        d = self._stage_decision(req)
+        try:
+            if d.allow:
+                extra = {"reveal": d.reveal} if d.reveal != "full" else {}
+                if "tool" in req:
+                    extra["tool"] = req["tool"]
+                for tok in dict.fromkeys(req["tokens"]):
+                    try:
+                        v, _ = self.b.detokenize(tok, req["tenant"], caller=req["caller"], decision=d.seq,
+                                                 defer=True, **extra)
+                        d.values[tok] = mask(v, d.reveal)
+                    except Exception as exc:  # noqa: BLE001  (logged by core.detokenize)
+                        d.values[tok] = {"error": type(exc).__name__}
+            self.b.ledger.sync()
+        except BaseException:
+            d.values.clear()   # never hand out values whose log entries may not be durable
+            raise
         return d
 
 

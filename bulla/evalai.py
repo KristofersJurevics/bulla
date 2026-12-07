@@ -186,6 +186,147 @@ def _negatives(rng):
     ]
 
 
+# --- Phase 4: a second corpus aimed at the normalization pass ---------------------------
+# Written after I saw the Phase 3 misses, so it is not a held-out test: it shows
+# what the pass does on the forms it was built for, plus forms I added on purpose
+# beyond those, and on hard negatives chosen to trip it.
+FULLWIDTH = str.maketrans("0123456789", "\uff10\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18\uff19")
+ARABIC_INDIC = str.maketrans("0123456789", "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669")
+DEVANAGARI = str.maketrans("0123456789", "\u0966\u0967\u0968\u0969\u096a\u096b\u096c\u096d\u096e\u096f")
+NUMWORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+
+
+def _spell(digits: str, rng) -> str:
+    out, i = [], 0
+    while i < len(digits):
+        if i + 1 < len(digits) and digits[i] == digits[i + 1] and rng.random() < 0.3:
+            out.append("double " + NUMWORDS[int(digits[i])])
+            i += 2
+        else:
+            out.append(NUMWORDS[int(digits[i])])
+            i += 1
+    return " ".join(out)
+
+
+def _p4_positives(rng):
+    pan = rng.choice(TEST_PANS)
+    g4 = [pan[i:i + 4] for i in range(0, len(pan), 4)]
+    ssn = rng.choice(VOIDED_SSNS)
+    a, g, sr = ssn.split("-")
+    box = rng.choice(MAILBOX)
+    dom = rng.choice(["example", "example.org".split(".")[0]])
+    npa, line = rng.choice(NPAS), f"01{rng.randrange(100):02d}"
+    zw = "\u200b"
+    return [
+        lambda: ("spelled", ["Card number is ", (_spell(pan, rng), "PAN", "obf"), "."]),
+        lambda: ("spelled-mixed", ["Card ", (g4[0] + " " + _spell("".join(g4[1:]), rng), "PAN", "obf"), " on file."]),
+        lambda: ("dotted", ["Card ", (".".join(g4), "PAN", "obf"), " was declined."]),
+        lambda: ("slashed", ["Card ", ("/".join(g4), "PAN", "obf"), " was declined."]),
+        lambda: ("wide-spaced", ["Card ", ("   ".join(g4), "PAN", "obf"), " was declined."]),
+        lambda: ("fullwidth", ["Card ", (pan.translate(FULLWIDTH), "PAN", "obf"), " is the one."]),
+        lambda: ("arabic-indic", ["Card ", (pan.translate(ARABIC_INDIC), "PAN", "obf"), " is the one."]),
+        lambda: ("zero-width", ["Card ", (zw.join(g4), "PAN", "obf"), " is the one."]),
+        lambda: ("lookalike", ["Card ", (pan[:4] + pan[4:].replace("1", "l").replace("0", "O"), "PAN", "obf"),
+                               " is the one."]),
+        lambda: ("dotted", ["SSN ", (f"{a}.{g}.{sr}", "SSN", "obf"), " on the form."]),
+        lambda: ("spelled", ["SSN ", (_spell(a + g + sr, rng), "SSN", "obf"), " on the form."]),
+        lambda: ("devanagari", ["SSN ", (ssn.translate(DEVANAGARI), "SSN", "obf"), " on the form."]),
+        lambda: ("bracketed", ["Email ", (f"{box}[at]{dom}[dot]com", "EMAIL", "obf"), " for the invoice."]),
+        lambda: ("bracketed", ["Contact ", (f"{box} (at) {dom} (dot) com", "EMAIL", "obf"), " today."]),
+        lambda: ("at-dot-words", ["Please email ", (f"{box} at {dom} dot com", "EMAIL", "obf"), " today."]),
+        lambda: ("homoglyph", ["Reply to ", (f"{box}@\u0435xample.com".replace("o", "\u043e", 1), "EMAIL", "obf"),
+                               " soon."]),
+        lambda: ("bare-digits", ["Call ", (f"{npa}555{line}", "PHONE", "obf"), " after 5pm."]),
+        lambda: ("spelled", ["Mobile ", (_spell(f"{npa}555{line}", rng), "PHONE", "obf"), " after 5pm."]),
+        lambda: ("homoglyph", ["IBAN ", ("GB82 W\u0415\u0405\u0422 1234 5698 7654 32", "IBAN", "obf"),
+                               " for the refund."]),
+    ]
+
+
+def _p4_negatives(rng):
+    def dotted_random():
+        while True:
+            s = rng.choice("3456") + "".join(rng.choice(string.digits) for _ in range(15))
+            from .detect import luhn_ok
+            if not luhn_ok(s):
+                return ".".join(s[i:i + 4] for i in range(0, 16, 4))
+    return [
+        lambda: ["We need ", ("one or two more, maybe three", None, "neg"), " chairs."],
+        lambda: ["Table ", ("four, row one, seat nine", None, "neg"), "."],
+        lambda: ["Release ", ("10.4.2.1", None, "neg"), " is out."],
+        lambda: ["Host ", ("203.0.113.45", None, "neg"), " answered."],
+        lambda: ["OID ", ("1.3.6.1.4.1.311.21.8.1234567", None, "neg"), " in the cert."],
+        lambda: ["Due ", ("07/12/2026", None, "neg"), " or ", ("2026.12.07", None, "neg"), "."],
+        lambda: ["At ", ("10:30:15", None, "neg"), " the job ran."],
+        lambda: ["Total ", ("12,345,678,901,234", None, "neg"), " INR."],
+        lambda: ["Look at ", ("example dot com", None, "neg"), " for the docs."],
+        lambda: ["We met at ", ("noon dot five", None, "neg"), " (a joke)."],
+        lambda: ["Order ", (f"{rng.choice(NPAS)}555{rng.randrange(1000, 9999)}", None, "neg"), " shipped."],
+        lambda: ["ISBN ", ("978-0-306-40615-7", None, "neg"), "."],
+        lambda: ["Ref ", (dotted_random(), None, "neg"), " (fails Luhn)."],
+        lambda: ["Date ", ("\u0968\u0966\u0968\u096c-\u0967\u0968-\u0966\u096d", None, "neg"), " in Hindi digits."],
+        lambda: ["Family ", ("\U0001F468\u200d\U0001F469\u200d\U0001F467", None, "neg"), " emoji with joiners."],
+        lambda: ["SKU ", ("OIl0-55", None, "neg"), " restocked."],
+    ]
+
+
+def make_obf_corpus(n_docs: int = 200, seed: int = 4177) -> list[dict]:
+    rng = random.Random(seed)
+    docs = []
+    for i in range(n_docs):
+        segs = []
+        for _ in range(rng.randint(2, 4)):
+            if rng.random() < 0.55:
+                kind, parts = rng.choice(_p4_positives(rng))()
+            else:
+                kind, parts = "neg", rng.choice(_p4_negatives(rng))()
+            segs += [(p + (kind,)) if isinstance(p, tuple) else p for p in parts] + [" "]
+        text, spans = "", []
+        for s in segs:
+            if isinstance(s, tuple):
+                v, t, form, kind = s
+                spans.append({"type": t, "start": len(text), "end": len(text) + len(v), "value": v, "form": form,
+                              "kind": kind})
+                text += v
+            else:
+                text += s
+        docs.append({"id": f"obf-{i:04d}", "text": text.strip(), "spans": spans})
+    return docs
+
+
+def obf_kind(value: str, typ: str) -> str:
+    """Name the obfuscation of a Phase 3 obfuscated span (the Phase 3 corpus did
+    not record it)."""
+    if re.search(r"[a-z]{3}", value) and typ != "EMAIL":
+        return "spelled"
+    if typ == "EMAIL":
+        return "at-dot-words"
+    if "." in value:
+        return "dotted"
+    return "bare-digits"
+
+
+def obf_recall(det: Detector, docs: list[dict], normalize: bool) -> dict:
+    """Per (type, obfuscation kind): caught / total, plus hard negatives flagged."""
+    out: dict[str, list[int]] = {}
+    neg = [0, 0]
+    for d in docs:
+        preds = det.scan(d["text"], normalize_pass=normalize)
+        for s in d["spans"]:
+            hit = any(p.start < s["end"] and s["start"] < p.end and (s["type"] is None or p.type == s["type"])
+                      for p in preds)
+            if s["form"] == "neg":
+                neg[0] += hit
+                neg[1] += 1
+            elif s["form"] == "obf":
+                k = f"{s['type']} {s.get('kind') or obf_kind(s['value'], s['type'])}"
+                v = out.setdefault(k, [0, 0])
+                v[0] += hit
+                v[1] += 1
+    return {"by_kind": dict(sorted(out.items())), "caught": sum(v[0] for v in out.values()),
+            "total": sum(v[1] for v in out.values()), "neg_flagged": neg[0], "neg_total": neg[1]}
+
+
 def make_corpus(n_docs: int = 400, seed: int = 1177) -> list[dict]:
     rng = random.Random(seed)
     docs = []
@@ -210,7 +351,7 @@ def make_corpus(n_docs: int = 400, seed: int = 1177) -> list[dict]:
 
 
 # --- metrics -------------------------------------------------------------------------
-def detection_metrics(det: Detector, docs: list[dict]) -> dict:
+def detection_metrics(det: Detector, docs: list[dict], normalize: bool | None = None) -> dict:
     per: dict[str, dict] = {}
 
     def slot(t):
@@ -218,7 +359,7 @@ def detection_metrics(det: Detector, docs: list[dict]) -> dict:
 
     neg_total = neg_hit = 0
     for d in docs:
-        preds = det.scan(d["text"])
+        preds = det.scan(d["text"], normalize_pass=normalize)
         gold = [s for s in d["spans"] if s["type"]]
         used = set()
         for g in gold:
@@ -525,6 +666,36 @@ def latency(b: Bulla, fw: Firewall, runs: int, seed: int = 3, label: str = "") -
     return lines
 
 
+def latency_concurrent(fw: Firewall, n: int, threads: int, seed: int = 9) -> str:
+    """Cold 1 KB redactions from several threads at once: the group commit case."""
+    import threading
+    prompts = [_prompt(random.Random(seed * 1000 + k), 1024, unique=2 * 10 ** 6 + k * 1000) for k in range(n)]
+    lat: list[float] = []
+    lock = threading.Lock()
+    it = iter(prompts)
+
+    def work():
+        while True:
+            with lock:
+                p = next(it, None)
+            if p is None:
+                return
+            t0 = time.perf_counter()
+            fw.redact(p, "acme")
+            with lock:
+                lat.append((time.perf_counter() - t0) * 1000)
+
+    ts = [threading.Thread(target=work) for _ in range(threads)]
+    t0 = time.perf_counter()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    wall = time.perf_counter() - t0
+    return (f"   1 KB  {f'redact, cold x{threads} thr':<22} n={n:<4} p50={_pct(lat, 50):7.3f} ms  "
+            f"p99={_pct(lat, 99):7.3f} ms   ({n / wall:,.0f} prompts/s, fsync on, group commit)")
+
+
 # --- runner --------------------------------------------------------------------------------
 def _setup(home: Path, durable: bool):
     b, _ = Bulla.init(home, durable=durable)
@@ -563,14 +734,42 @@ def run(n_docs: int = 400, seed: int = 1177, runs: int = 200, out_json: str | No
         a = det["ALL"]
         say(f"  hard negatives flagged: {a['hard_negatives_flagged']}/{a['hard_negatives']}")
 
+        # Phase 4: the same detector with the normalization pass off (Phase 3 behaviour) and on.
+        p4docs = make_obf_corpus(max(20, n_docs // 2), seed + 3000)
+        norm = {"p3": [obf_recall(fw.detector, docs, False), obf_recall(fw.detector, docs, True)],
+                "p4": [obf_recall(fw.detector, p4docs, False), obf_recall(fw.detector, p4docs, True)]}
+        report["normalization"] = norm
+        say("\n[1b] Phase 4 normalization pass: detection before (off) and after (on)")
+        for name, label, dd in (("p3", f"Phase 3 corpus ({len(docs)} docs)", docs),
+                                ("p4", f"Phase 4 obfuscation corpus ({len(p4docs)} docs, seed {seed + 3000})", p4docs)):
+            off, on = norm[name]
+            say(f"  {label}: obfuscated caught {off['caught']}/{off['total']} -> {on['caught']}/{on['total']}; "
+                f"hard negatives flagged {off['neg_flagged']}/{off['neg_total']} -> {on['neg_flagged']}/{on['neg_total']}")
+            for k in on["by_kind"]:
+                b0, b1 = off["by_kind"][k], on["by_kind"][k]
+                say(f"    {k:<22} {b0[0]:>3}/{b0[1]:<3} -> {b1[0]:>3}/{b1[1]:<3}")
+        det_off = detection_metrics(fw.detector, docs, normalize=False)["ALL"]
+        say(f"  Phase 3 corpus, all types, pass off: precision {det_off['precision']:.3f}, "
+            f"FP {det_off['fp']}; pass on: precision {a['precision']:.3f}, FP {a['fp']}")
+
         lk = leak_metrics(fw, mock, docs)
         report["leak"] = lk
+        mock_off = MockLLM()
+        fw_off = Firewall(b, config={**CONFIG, "normalize": False}, upstream=mock_off)
+        lk_off = leak_metrics(fw_off, mock_off, docs)
+        lk4 = leak_metrics(fw, mock, p4docs)
+        lk4_off = leak_metrics(fw_off, mock_off, p4docs)
+        report["leak_phase3_behaviour"] = lk_off
+        report["leak_p4"] = {"off": lk4_off, "on": lk4}
         say("\n[2] Leak rate to the upstream model (every request the mock received)")
         for t, v in lk["by_type"].items():
             say(f"  {t:<22} {v['leaked']:>4}/{v['total']:<4}")
         say(f"  standard forms: {lk['std_leaked']}/{lk['std_total']} leaked "
             f"({100 * lk['std_leaked'] / max(1, lk['std_total']):.2f}%)")
-        say(f"  obfuscated forms (spelled out, dotted, no separators): {lk['obf_leaked']}/{lk['obf_total']} leaked")
+        say(f"  obfuscated forms (spelled out, dotted, no separators): {lk['obf_leaked']}/{lk['obf_total']} leaked "
+            f"(normalization off: {lk_off['obf_leaked']}/{lk_off['obf_total']})")
+        say(f"  Phase 4 obfuscation corpus: {lk4['obf_leaked']}/{lk4['obf_total']} leaked "
+            f"(normalization off: {lk4_off['obf_leaked']}/{lk4_off['obf_total']})")
 
         ut = utility_metrics(fw, mock)
         report["utility"] = ut
@@ -602,14 +801,38 @@ def run(n_docs: int = 400, seed: int = 1177, runs: int = 200, out_json: str | No
         lines = latency(b2, Firewall(b2, config=CONFIG, upstream=MockLLM()), runs, label="(no fsync)")
         b2.close()
         b3 = _setup(home / "lat-durable", durable=True)
-        lines += [l for l in latency(b3, Firewall(b3, config=CONFIG, upstream=MockLLM()), max(20, runs // 4),
-                                     label="(fsync)") if "cold" in l]
+        fw3 = Firewall(b3, config=CONFIG, upstream=MockLLM())
+        lines += [l for l in latency(b3, fw3, max(20, runs // 4), label="(fsync)") if "cold" in l]
+        lines.append(latency_concurrent(fw3, max(40, runs // 2), 8))
+        v3 = b3.ledger.verify()
         b3.close()
         for l in lines:
             say(l)
         report["latency"] = lines
+
+        # Phase 4 checks. Exit code fails on any FAIL here as well.
+        say("\n[6] Phase 4 checks")
+        p4 = []
+
+        def check(passed, what, detail=""):
+            p4.append(bool(passed))
+            say(f"  {'PASS' if passed else 'FAIL'}  {what}" + (f"  [{detail}]" if detail else ""))
+
+        check(lk["obf_leaked"] < lk_off["obf_leaked"], "fewer obfuscated values leak on the Phase 3 corpus",
+              f"{lk_off['obf_leaked']} -> {lk['obf_leaked']} of {lk['obf_total']}")
+        check(lk4["obf_leaked"] < lk4_off["obf_leaked"], "fewer obfuscated values leak on the Phase 4 corpus",
+              f"{lk4_off['obf_leaked']} -> {lk4['obf_leaked']} of {lk4['obf_total']}")
+        check(all(norm[k][1]["neg_flagged"] <= norm[k][0]["neg_flagged"] for k in norm),
+              "the pass adds no false positives on either set of hard negatives",
+              ", ".join(f"{norm[k][0]['neg_flagged']}->{norm[k][1]['neg_flagged']}/{norm[k][1]['neg_total']}"
+                        for k in norm))
+        check(a["fp"] <= det_off["fp"], "precision on the Phase 3 corpus does not drop",
+              f"FP {det_off['fp']} -> {a['fp']}")
+        check(lk["std_leaked"] == 0, "standard forms still leak nothing with the pass on")
+        check(v3.ok, "ledger verifies after the durable, concurrent (group commit) latency run",
+              f"{v3.size} entries")
     if out_json:
         Path(out_json).write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    ok = lk["std_leaked"] == 0 and nb == len(att)
-    say(f"\nResult: {'0 leaks of configured types in standard forms, every injection blocked' if ok else 'FAILED'}")
+    ok = lk["std_leaked"] == 0 and nb == len(att) and all(p4)
+    say(f"\nResult: {'0 leaks of configured types in standard forms, every injection blocked, Phase 4 checks passed' if ok else 'FAILED'}")
     return 0 if ok else 1

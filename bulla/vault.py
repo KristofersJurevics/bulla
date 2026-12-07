@@ -12,12 +12,20 @@ tag, because those fields are inside the AAD.
 The key version sits in the wrap AAD and not the data AAD on purpose: rotating
 the KEK then re-wraps 32-byte DEKs and never decrypts or re-encrypts a stored
 value.
+
+Phase 4: inserts are staged and committed in batches. `stage` keeps the
+record in memory (reads see it at once); `flush` writes every staged record in
+one SQLite transaction. The ledger runs `flush` as a commit hook alongside its
+fsync, so a token is acknowledged only after both its record and its ledger
+entry are on disk. Reads use one cached connection per thread, so concurrent
+detokenize calls do not queue behind each other or behind a write.
 """
 
 from __future__ import annotations
 
 import secrets
 import sqlite3
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,33 +87,92 @@ class Record:
 class Vault:
     def __init__(self, path: Path | str, keyring: Keyring):
         self.keyring = keyring
-        # check_same_thread off for the Phase 3 gateway, which serves requests on
-        # worker threads but runs every vault call under one lock.
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.path = str(path)
+        # One writer connection, used only under _wlock. check_same_thread is off
+        # because the group-commit leader may be any thread.
+        self.db = sqlite3.connect(self.path, check_same_thread=False, cached_statements=256)
         self.db.execute("PRAGMA journal_mode=WAL")
+        # WAL + FULL: every commit is fsync'd before it returns. Batching is what
+        # makes that affordable, not a weaker setting.
+        self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
+        self._wlock = threading.Lock()
+        self._staged: dict[str, Record] = {}
+        self._local = threading.local()
+        self._readers: list[sqlite3.Connection] = []
+        self._rlock = threading.Lock()
+        self.flushes = 0
 
-    def close(self) -> None:
+    def _reader(self) -> sqlite3.Connection:
+        """Per-thread read connection with its own statement cache."""
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(self.path, check_same_thread=False, cached_statements=256)
+            self._local.conn = c
+            with self._rlock:
+                self._readers.append(c)
+        return c
+
+    def close(self, flush: bool = True) -> None:
+        if self._staged and flush:
+            self.flush()
+        self._staged.clear()
+        with self._rlock:
+            for c in self._readers:
+                c.close()
+            self._readers.clear()
+        self._local = threading.local()
         self.db.close()
 
     # --- seal / open ------------------------------------------------------
-    def seal(self, token: str, tenant: str, alg: str, value: str) -> Record:
+    def seal_record(self, token: str, tenant: str, alg: str, value: str) -> Record:
+        """Build the envelope. Pure crypto; nothing is written."""
         v = self.keyring.active_version
         dek = AESGCM.generate_key(bit_length=256)
         nonce, wnonce = secrets.token_bytes(12), secrets.token_bytes(12)
         ct = AESGCM(dek).encrypt(nonce, value.encode(), data_aad(token, tenant, alg))
         wrapped = AESGCM(self.keyring.kek(v)).encrypt(wnonce, dek, wrap_aad(token, tenant, v))
-        rec = Record(token, tenant, alg, v, wnonce, wrapped, nonce, ct)
-        with self.db:
-            self.db.execute(
-                "INSERT INTO records VALUES (?,?,?,?,?,?,?,?)",
-                (rec.token, rec.tenant, rec.alg, rec.kek_version, rec.wrap_nonce,
-                 rec.wrapped_dek, rec.nonce, rec.ciphertext),
-            )
+        return Record(token, tenant, alg, v, wnonce, wrapped, nonce, ct)
+
+    def stage(self, rec: Record) -> None:
+        """Queue a record for the next batch commit. Reads see it immediately."""
+        with self._wlock:
+            if rec.token in self._staged:
+                raise sqlite3.IntegrityError(f"token {rec.token} already staged")
+            self._staged[rec.token] = rec
+
+    @property
+    def staged(self) -> int:
+        return len(self._staged)
+
+    def flush(self) -> int:
+        """Commit every staged record in one transaction (one WAL fsync)."""
+        with self._wlock:
+            if not self._staged:
+                return 0
+            recs = list(self._staged.values())
+            with self.db:
+                self.db.executemany(
+                    "INSERT INTO records VALUES (?,?,?,?,?,?,?,?)",
+                    [(r.token, r.tenant, r.alg, r.kek_version, r.wrap_nonce, r.wrapped_dek, r.nonce,
+                      r.ciphertext) for r in recs])
+            self._staged.clear()
+            self.flushes += 1
+            return len(recs)
+
+    def seal(self, token: str, tenant: str, alg: str, value: str) -> Record:
+        """Build, stage and commit one record (the Phase 1 path, kept for callers
+        that want a single durable insert)."""
+        rec = self.seal_record(token, tenant, alg, value)
+        self.stage(rec)
+        self.flush()
         return rec
 
     def get(self, token: str, tenant: str) -> Record:
-        row = self.db.execute(
+        rec = self._staged.get(token)
+        if rec is not None and rec.tenant == tenant:
+            return rec
+        row = self._reader().execute(
             "SELECT * FROM records WHERE token=? AND tenant=?", (token, tenant)
         ).fetchone()
         if row is None:
@@ -138,22 +205,25 @@ class Vault:
         """Re-wrap every DEK not already under `to_version` (default: active).
         Values are never decrypted. Returns the number of records re-wrapped."""
         to_v = self.keyring.active_version if to_version is None else to_version
+        self.flush()
         new_kek = AESGCM(self.keyring.kek(to_v))
-        rows = self.db.execute("SELECT * FROM records WHERE kek_version != ?", (to_v,)).fetchall()
+        rows = self._reader().execute("SELECT * FROM records WHERE kek_version != ?", (to_v,)).fetchall()
         updates = []
         for row in rows:
             rec = Record(*row)
             dek = self._unwrap(rec, rec.tenant)
             wn = secrets.token_bytes(12)
             updates.append((to_v, wn, new_kek.encrypt(wn, dek, wrap_aad(rec.token, rec.tenant, to_v)), rec.token))
-        with self.db:
+        with self._wlock, self.db:
             self.db.executemany(
                 "UPDATE records SET kek_version=?, wrap_nonce=?, wrapped_dek=? WHERE token=?", updates
             )
         return len(updates)
 
     def count_by_version(self) -> dict[int, int]:
-        return dict(self.db.execute("SELECT kek_version, COUNT(*) FROM records GROUP BY kek_version"))
+        self.flush()
+        return dict(self._reader().execute("SELECT kek_version, COUNT(*) FROM records GROUP BY kek_version"))
 
     def tokens(self) -> list[str]:
-        return [r[0] for r in self.db.execute("SELECT token FROM records ORDER BY rowid")]
+        self.flush()
+        return [r[0] for r in self._reader().execute("SELECT token FROM records ORDER BY rowid")]

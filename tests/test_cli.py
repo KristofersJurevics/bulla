@@ -110,7 +110,7 @@ class CLITests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("all tampering detected", r.stdout)
             self.assertNotIn("\n  FAIL  ", r.stdout)
-            self.assertIn("every attack in parts A, B and C was stopped or detected", r.stdout)
+            self.assertIn("every attack in parts A, B, C and D was stopped or detected", r.stdout)
 
 
 if __name__ == "__main__":

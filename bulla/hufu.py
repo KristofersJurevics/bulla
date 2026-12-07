@@ -94,7 +94,14 @@ def manifest_sha256(home: Path) -> str:
 
 
 # --- init ----------------------------------------------------------------
-def init(home: Path, t: int = 3, n: int = 5, rt: int = 4, rn: int = 5) -> InitResult:
+def init(home: Path, t: int = 3, n: int = 5, rt: int = 4, rn: int = 5, provider=None,
+         provider_mode: str | None = None) -> InitResult:
+    """`provider` (Phase 4): with provider_mode "auto" the provider also gets a
+    wrap of the KDK and can unseal alone; with "dual" the custody wrap is put
+    behind the provider, so a custody unseal needs the shares and the provider.
+    The recovery set never depends on the provider."""
+    if (provider is None) != (provider_mode is None) or provider_mode not in (None, "auto", "dual"):
+        raise ValueError("provider and provider_mode (auto or dual) go together")
     home = Path(home)
     if (home / KEYRING).exists():
         raise FileExistsError(f"{home / KEYRING} already exists; refusing to overwrite custody")
@@ -128,6 +135,10 @@ def init(home: Path, t: int = 3, n: int = 5, rt: int = 4, rn: int = 5) -> InitRe
         for i in range(len(root)):
             root[i] = 0
         paths[set_name] = out
+    if provider_mode == "dual":
+        wraps["custody"] = Keyring.dual_wrap(provider, wraps["custody"])
+    elif provider_mode == "auto":
+        wraps["kms"] = kr.kms_wrap(provider)
     kr.save(wraps)
     (home / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return InitResult(kr, paths["custody"], paths["recovery"], manifest["ledger_key_fp"],
@@ -189,7 +200,7 @@ def check_shares(manifest: dict, set_name: str, share_paths: list[Path]) -> list
 
 
 def unseal(home: Path, share_paths: list[Path], *, breakglass: bool = False,
-           ttl: float | None = None, clock=time.time) -> tuple[Keyring, list[str]]:
+           ttl: float | None = None, clock=time.time, provider=None) -> tuple[Keyring, list[str]]:
     """Reconstruct the root key in memory, open the sealed keyring, zero the root.
     Returns the unsealed keyring and the custodian names that took part."""
     home = Path(home)
@@ -207,7 +218,7 @@ def unseal(home: Path, share_paths: list[Path], *, breakglass: bool = False,
         expires = clock() + ttl if ttl is not None else None
         kr = Keyring.open_sealed(home / KEYRING, set_name, ms["set_id"], bytes(root),
                                  mode="breakglass" if breakglass else "custody",
-                                 expires_at=expires, clock=clock)
+                                 expires_at=expires, clock=clock, provider=provider)
     finally:
         for i in range(len(root)):
             root[i] = 0
@@ -215,3 +226,15 @@ def unseal(home: Path, share_paths: list[Path], *, breakglass: bool = False,
         kr.wipe()
         raise ShareError("keyring ledger key does not match the custody manifest")
     return kr, [s.custodian for s in good[: ms["t"]]]
+
+
+def unseal_auto(home: Path, provider, clock=time.time) -> tuple[Keyring, list[str]]:
+    """Phase 4 auto-unseal: the key provider alone opens the keyring through the
+    kms wrap. No shares; the ledger entry names the provider and key instead."""
+    home = Path(home)
+    manifest = load_manifest(home)
+    kr = Keyring.open_sealed(home / KEYRING, "kms", None, provider=provider, mode="kms", clock=clock)
+    if kr.ledger_public_key.hex() != manifest["ledger_public_key"]:
+        kr.wipe()
+        raise ShareError("keyring ledger key does not match the custody manifest")
+    return kr, [f"{provider.name}:{provider.key}"]

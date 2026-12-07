@@ -5,10 +5,14 @@ Data:      tokenize | detokenize (through KAUTILYA) | verify (public key only)
 Keys:      rotate | retire
 Policy:    caller-add | policy-load
 AI:        firewall-load | redact | ingest | ask | gateway | eval-ai
-Other:     demo | bench
+Service:   serve (gateway plus /healthz, /readyz, /metrics; SIGTERM seals)
+KMS:       kms-enroll | init --kms ... --kms-mode auto|dual | any command with --kms ...
+Other:     demo | bench | fips-status
 
 Commands that need keys take --share PATH (repeat it t times) or BULLA_SHARES
-(paths joined with the OS path separator). One-shot commands unseal, run and
+(paths joined with the OS path separator). With a key provider enrolled in
+auto mode, --kms and --kms-key (or BULLA_KMS, BULLA_KMS_KEY) unseal without
+shares. One-shot commands unseal, run and
 seal in the same process. `unseal` keeps the keys in memory for a session that
 reads commands from stdin until `seal` or end of input.
 """
@@ -31,8 +35,8 @@ from .khipu import Khipu
 from .vault import TokenNotFound, VaultIntegrityError
 
 NEEDS_KEYS = {"tokenize", "detokenize", "rotate", "retire", "caller-add", "policy-load",
-              "firewall-load", "redact", "ingest", "ask", "gateway"}
-SESSION_CMDS = (NEEDS_KEYS - {"gateway"}) | {"verify", "status", "seal"}
+              "firewall-load", "redact", "ingest", "ask", "gateway", "serve", "kms-enroll"}
+SESSION_CMDS = (NEEDS_KEYS - {"gateway", "serve"}) | {"verify", "status", "seal"}
 
 
 def _home(args) -> Path:
@@ -53,6 +57,17 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--share", action="append", help="custodian share file (repeat t times)")
     ap.add_argument("--breakglass", action="store_true", help="unseal with the recovery quorum instead")
     ap.add_argument("--reason", help="required with --breakglass; written to the ledger")
+    g = ap.add_argument_group("key provider (Phase 4; optional extras in requirements-kms.txt)")
+    g.add_argument("--kms", help="aws-kms | azure-kv | vault-transit | pkcs11 (or $BULLA_KMS)")
+    g.add_argument("--kms-key", help="key id/ARN/alias, Key Vault key URL, transit key name or PKCS#11 "
+                                     "key label (or $BULLA_KMS_KEY)")
+    g.add_argument("--kms-region", help="aws-kms region (default: the AWS SDK's)")
+    g.add_argument("--kms-addr", help="vault-transit address (or $VAULT_ADDR / $BAO_ADDR)")
+    g.add_argument("--kms-mount", help="vault-transit mount (default transit)")
+    g.add_argument("--kms-namespace", help="vault-transit namespace (Vault Enterprise / OpenBao)")
+    g.add_argument("--kms-algorithm", help="azure-kv wrap algorithm (default RSA-OAEP-256; A256KW for Managed HSM)")
+    g.add_argument("--pkcs11-lib", help="PKCS#11 module path (or $BULLA_PKCS11_LIB)")
+    g.add_argument("--pkcs11-token", help="PKCS#11 token label (or $BULLA_PKCS11_TOKEN)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("init", help="create custody: split root keys into share files")
@@ -60,6 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-n", "--custodians", type=int, default=5)
     p.add_argument("--recovery-threshold", type=int, default=4)
     p.add_argument("--recovery-custodians", type=int, default=5)
+    p.add_argument("--kms-mode", choices=["auto", "dual"],
+                   help="with --kms: auto = the provider can also unseal alone; dual = custody unseal needs "
+                        "the shares and the provider (only possible at init)")
 
     sub.add_parser("status", help="custody and ledger summary (no shares needed)")
     sub.add_parser("unseal", help="unseal and read commands from stdin until 'seal'")
@@ -124,6 +142,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--upstream-url", help="OpenAI-compatible base URL (default: offline mock model)")
     p.add_argument("--upstream-key-env", help="environment variable holding the upstream API key")
 
+    p = sub.add_parser("serve", help="the gateway as a service: /healthz, /readyz, /metrics; seals on SIGTERM")
+    p.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 only inside a container or behind a proxy")
+    p.add_argument("--port", type=int, default=8088)
+    p.add_argument("--upstream-url", help="OpenAI-compatible base URL (default: offline mock model)")
+    p.add_argument("--upstream-key-env", help="environment variable holding the upstream API key")
+
+    sub.add_parser("kms-enroll", help="add an auto-unseal wrap for the --kms provider (needs a share quorum)")
+    sub.add_parser("fips-status", help="which OpenSSL the cryptography package uses, and whether FIPS mode is on")
+
     p = sub.add_parser("eval-ai", help="AI firewall evaluation on a synthetic corpus (temp dir, offline)")
     p.add_argument("--docs", type=int, default=400)
     p.add_argument("--seed", type=int, default=1177)
@@ -136,11 +163,44 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bench", help="measure latency on this machine")
     p.add_argument("-n", type=int, default=1000)
     p.add_argument("--no-fsync", action="store_true")
+    p.add_argument("--threads", type=int, nargs="*", default=[4, 16],
+                   help="thread counts for the concurrent runs (default 4 16; none to skip)")
     return ap
 
 
 def _err(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)
+
+
+def _provider(args):
+    """Key provider from flags or environment, or None. Endpoints and keys come
+    from the operator here, never from keyring.sealed (see kms.from_options)."""
+    from . import kms
+    kind = getattr(args, "kms", None) or os.environ.get("BULLA_KMS")
+    if not kind:
+        return None
+    return kms.from_options(
+        kind, args.kms_key or os.environ.get("BULLA_KMS_KEY"), region=args.kms_region,
+        addr=args.kms_addr or os.environ.get("VAULT_ADDR") or os.environ.get("BAO_ADDR"),
+        mount=args.kms_mount, namespace=args.kms_namespace or os.environ.get("VAULT_NAMESPACE"),
+        algorithm=args.kms_algorithm, pkcs11_lib=args.pkcs11_lib or os.environ.get("BULLA_PKCS11_LIB"),
+        pkcs11_token=args.pkcs11_token or os.environ.get("BULLA_PKCS11_TOKEN"))
+
+
+def fips_status() -> dict:
+    """Report, do not claim: BULLA is not FIPS validated. This says whether the
+    OpenSSL under `cryptography` is running with a FIPS provider."""
+    from cryptography.hazmat.backends.openssl import backend
+    try:
+        from cryptography.hazmat.bindings._rust import openssl as rust_openssl
+        fips = bool(rust_openssl.is_fips_enabled())
+    except (ImportError, AttributeError):
+        fips = bool(getattr(backend, "_fips_enabled", False))
+    import cryptography
+    return {"cryptography": cryptography.__version__, "openssl": backend.openssl_version_text(),
+            "fips_enabled": fips,
+            "note": "BULLA is not FIPS validated. fips_enabled=true means the OpenSSL that cryptography loaded "
+                    "has a FIPS provider active; see the README for which BULLA algorithms that covers."}
 
 
 def _verify(home: Path, args) -> int:
@@ -159,10 +219,16 @@ def _status(home: Path) -> int:
     man = hufu.load_manifest(home)
     kr = json.loads((home / hufu.KEYRING).read_text(encoding="utf-8"))
     led = Khipu(home / "khipu.jsonl", public_key=bytes.fromhex(man["ledger_public_key"]))
+    wraps = kr["wraps"]
+    providers = {}
+    if "kms" in wraps:
+        providers["auto"] = {k: wraps["kms"]["blob"].get(k) for k in ("provider", "key")}
+    if "outer" in wraps.get("custody", {}):
+        providers["dual"] = {k: wraps["custody"]["outer"].get(k) for k in ("provider", "key")}
     print(json.dumps({"custody": {k: man["sets"]["custody"][k] for k in ("set_id", "t", "n")},
                       "recovery": {k: man["sets"]["recovery"][k] for k in ("set_id", "t", "n")},
                       "ledger_key_fp": man["ledger_key_fp"], "keyring_generation": kr["generation"],
-                      "ledger_entries": len(led.leaves)}, indent=2))
+                      "key_providers": providers, "ledger_entries": len(led.leaves)}, indent=2))
     return 0
 
 
@@ -216,7 +282,20 @@ def run_command(args, b: Bulla) -> int:
             _err(str(exc))
             return 2
         print(json.dumps({"policy_sha256": digest}))
-    elif args.cmd in ("firewall-load", "redact", "ingest", "ask", "gateway"):
+    elif args.cmd == "kms-enroll":
+        from .kms import KeyProviderError
+        try:
+            prov = _provider(args)
+            if prov is None:
+                _err("kms-enroll needs --kms and --kms-key")
+                return 2
+            info = b.enroll_provider(prov)
+        except (KeyProviderError, ValueError) as exc:
+            _err(str(exc))
+            return 2
+        print(json.dumps({"enrolled": info, "next": "unseal with --kms/--kms-key and no shares; the custody "
+                                                    "and recovery shares still work"}))
+    elif args.cmd in ("firewall-load", "redact", "ingest", "ask", "gateway", "serve"):
         return _ai_command(args, b)
     return 0
 
@@ -263,11 +342,22 @@ def _ai_command(args, b: Bulla) -> int:
             return 2
         print(json.dumps({"answer": r["choices"][0]["message"].get("content"), "retrieved": r["retrieved"],
                           "bulla": r["bulla"]}))
-    elif args.cmd == "gateway":
+    elif args.cmd in ("gateway", "serve"):
+        import signal
+        import threading
         from .gateway import Gateway, make_server
         srv = make_server(Gateway(fw), args.host, args.port)
+        if args.cmd == "serve":
+            # Kubernetes sends SIGTERM: stop taking requests, let the caller seal.
+            def _stop(*_):
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+            for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)):
+                if sig is not None:
+                    signal.signal(sig, _stop)
         print(json.dumps({"listening": f"http://{args.host}:{srv.server_address[1]}",
-                          "upstream": fw.upstream.name}), flush=True)
+                          "upstream": fw.upstream.name, "mode": b.keyring.mode,
+                          "endpoints": ["/v1/chat/completions", "/v1/redact", "/v1/tool-call", "/healthz",
+                                        "/readyz", "/metrics"]}), flush=True)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
@@ -278,9 +368,12 @@ def _ai_command(args, b: Bulla) -> int:
 
 
 def _open(home: Path, args) -> Bulla | None:
+    from .kms import KeyProviderError
     try:
-        return Bulla.open(home, _shares(args), breakglass=args.breakglass, reason=args.reason)
-    except (hufu.ShareError, KeyringError, KeyringRollback, ValueError, FileNotFoundError) as exc:
+        return Bulla.open(home, _shares(args), breakglass=args.breakglass, reason=args.reason,
+                          provider=None if args.breakglass else _provider(args))
+    except (hufu.ShareError, KeyringError, KeyringRollback, KeyProviderError, ValueError,
+            FileNotFoundError) as exc:
         _err(f"{type(exc).__name__}: {exc}")
         return None
 
@@ -340,15 +433,24 @@ def main(argv: list[str] | None = None) -> int:
         return evalai.run(args.docs, args.seed, args.runs, args.json)
     if args.cmd == "bench":
         from . import bench
-        bench.run(args.n, durable=not args.no_fsync)
+        bench.run(args.n, durable=not args.no_fsync, threads=args.threads)
+        return 0
+    if args.cmd == "fips-status":
+        print(json.dumps(fips_status(), indent=2))
         return 0
 
     home = _home(args)
     if args.cmd == "init":
+        from .kms import KeyProviderError
         try:
+            prov = _provider(args)
+            if (prov is None) != (args.kms_mode is None):
+                _err("--kms-mode and --kms go together")
+                return 2
             b, res = Bulla.init(home, args.threshold, args.custodians,
-                                args.recovery_threshold, args.recovery_custodians)
-        except (FileExistsError, ValueError) as exc:
+                                args.recovery_threshold, args.recovery_custodians,
+                                provider=prov, provider_mode=args.kms_mode)
+        except (FileExistsError, ValueError, KeyProviderError) as exc:
             _err(str(exc))
             return 2
         b.seal()
@@ -357,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
                           "custodian_shares": [str(p) for p in res.custody_shares],
                           "recovery_shares": [str(p) for p in res.recovery_shares],
                           "ledger_key_fp": res.ledger_key_fp,
+                          **({"key_provider": {"mode": args.kms_mode, **prov.ref()}} if prov else {}),
                           "next": "hand each share file to its custodian and delete the local copy; "
                                   "record ledger_key_fp somewhere the host cannot edit"}, indent=2))
         return 0

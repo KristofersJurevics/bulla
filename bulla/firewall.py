@@ -27,6 +27,7 @@ import copy
 import hashlib
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -78,6 +79,7 @@ class Firewall:
         self.gate = gate or Gate(bulla)
         self.upstream = upstream
         self.tools: dict[str, callable] = {}
+        self._mint_lock = threading.Lock()
 
     def _pinned_config(self) -> dict | None:
         """Use the config pinned in the sealed keyring. An edited file fails closed;
@@ -134,7 +136,21 @@ class Firewall:
         return cls.upper()
 
     # --- redact (inbound, ingest, tool results, and the raw-value pass outbound) --
-    def redact(self, text: str, tenant: str, via: str = "firewall", cache: dict | None = None) -> Redaction:
+    def redact(self, text: str, tenant: str, via: str = "firewall", cache: dict | None = None,
+               commit: bool = True) -> Redaction:
+        """Tokenize every detected value. New tokens are minted with deferred
+        durability and committed once at the end (one vault transaction, one
+        ledger fsync per prompt instead of one per value). With commit=False the
+        caller must call `self.b.commit()` before the text leaves the firewall."""
+        t0 = time.perf_counter()
+        r = self._redact(text, tenant, via, cache)
+        if r.entities and commit:
+            # Also covers reused tokens another thread minted but has not committed yet.
+            self.b.commit()
+            self.b.metrics.observe("bulla_op_seconds", time.perf_counter() - t0, "redact")
+        return r
+
+    def _redact(self, text: str, tenant: str, via: str, cache: dict | None) -> Redaction:
         if not text:
             return Redaction(text)
         masked = text
@@ -194,12 +210,16 @@ class Firewall:
         mode = spec["mode"]
         alg = "ff1/aes-256" if mode == "ff1" else "vault/aes-256-gcm"
         token, fresh = None, 0
-        if self.reuse:
-            commit = self.b.keyring.commitment(tenant, m.norm)
-            token = self.b.ledger.by_commit.get((tenant, m.cls, alg, commit))
-        if token is None:
-            token, _ = self.b.tokenize(m.norm, tenant, mode, m.cls, via=via)
-            fresh = 1
+        # Look up and mint under one lock, so two concurrent requests carrying the
+        # same new value still get one token. Minting here is deferred (no fsync),
+        # so the lock is held for microseconds.
+        with self._mint_lock:
+            if self.reuse:
+                commit = self.b.keyring.commitment(tenant, m.norm)
+                token = self.b.ledger.by_commit.get((tenant, m.cls, alg, commit))
+            if token is None:
+                token, _ = self.b.tokenize(m.norm, tenant, mode, m.cls, defer=True, via=via)
+                fresh = 1
         if mode == "ff1":
             surface = token
         elif spec["hint"] == "last4":
@@ -261,6 +281,7 @@ class Firewall:
         inbound = []
         for msg in up["messages"]:
             inbound += self._redact_message(msg, tenant, "chat-in", cache)
+        self.b.commit()   # every token in the request is durable before it leaves
         resp = self.upstream.complete(up)
         # Outbound pass 1: raw values the model produced become tokens too.
         caught = []
@@ -293,7 +314,7 @@ class Firewall:
         ents = []
 
         def red(s):
-            r = self.redact(s, tenant, via, cache)
+            r = self.redact(s, tenant, via, cache, commit=False)
             ents.extend(r.entities)
             return r.text
 

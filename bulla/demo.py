@@ -4,6 +4,7 @@ Part A (Phase 1): seal sample data, then tamper with the vault and the ledger.
 Part B (Phase 2): attack HUFU custody and the KAUTILYA policy gate, and try to
 rewrite the ledger while holding the sealed keyring file and one custodian share.
 Part C (Phase 3): the AI data firewall, RAG, the tool guard and injection attacks.
+Part D (Phase 4): bring your own KMS, group commit, obfuscated values, service endpoints.
 """
 
 from __future__ import annotations
@@ -75,8 +76,10 @@ def run(home: Path | None = None) -> int:
         rc_b = demo_phase2.run(home / "phase2")
         from . import demo_phase3
         rc_c = demo_phase3.run(home / "phase3")
-        ok = rc_a == rc_b == rc_c == 0
-        _say(f"\nOverall: {'every attack in parts A, B and C was stopped or detected' if ok else 'SOMETHING WAS MISSED'}")
+        from . import demo_phase4
+        rc_d = demo_phase4.run(home / "phase4")
+        ok = rc_a == rc_b == rc_c == rc_d == 0
+        _say(f"\nOverall: {'every attack in parts A, B, C and D was stopped or detected' if ok else 'SOMETHING WAS MISSED'}")
         return 0 if ok else 1
     finally:
         if tmp is not None:

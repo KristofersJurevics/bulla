@@ -13,6 +13,13 @@ data key; it lets either unseal path open and re-save the same keyring without
 the other root key. The body holds the versioned KEKs, the commitment key, the
 Ed25519 ledger signing key, caller API keys and the pinned policy hash.
 
+Phase 4 adds key providers (kms.py). A provider can hold a third wrap of the
+KDK (`wraps.kms`, "auto" mode: the provider alone unseals, as with Vault or
+OpenBao auto-unseal), or wrap the custody wrap itself ("dual" mode: the
+custody path needs the share quorum and the provider). The recovery wrap is
+never put behind a provider, so losing the cloud account or the HSM does not
+lose the data: break-glass still works with four recovery shares.
+
 Secrets are decoded into bytearrays so `wipe()` can zero them. That is best
 effort: `cryptography` and the interpreter make their own copies, and Python
 gives no way to scrub those.
@@ -112,18 +119,38 @@ class Keyring:
         return cls(path, body, bytearray(secrets.token_bytes(32)), 0)
 
     @classmethod
-    def open_sealed(cls, path: Path, set_name: str, set_id: str, root_key: bytes, **kw) -> "Keyring":
+    def open_sealed(cls, path: Path, set_name: str, set_id: str | None, root_key: bytes | None = None, *,
+                    provider=None, **kw) -> "Keyring":
+        """Open with a root key rebuilt from shares (custody or recovery), or with a
+        key provider alone (set "kms"). A custody wrap enrolled in dual mode needs both."""
+        from .kms import KeyProviderError, LocalProvider
         f = json.loads(Path(path).read_text(encoding="utf-8"))
         if f.get("format") != FORMAT:
             raise KeyringError(f"unexpected keyring format {f.get('format')!r}")
-        w = f["wraps"][set_name]
+        w = f["wraps"].get(set_name)
+        if w is None:
+            raise KeyringError(f"keyring has no {set_name} wrap (no key provider enrolled?)")
+        if set_id is None:
+            set_id = w["set_id"]
         if w["set_id"] != set_id:
             raise KeyringError(f"{set_name} shares belong to set {set_id}, keyring expects {w['set_id']}")
         try:
-            kdk = bytearray(AESGCM(bytes(root_key)).decrypt(
-                unb64(w["nonce"]), bytes(unb64(w["ct"])), kdk_aad(set_name, set_id)))
+            if set_name == "kms":
+                if provider is None:
+                    raise KeyringError("the kms wrap needs a key provider")
+                kdk = provider.unwrap(w["blob"], kdk_aad("kms", set_id))
+            else:
+                if "outer" in w:
+                    # dual control: the custody wrap is itself wrapped by the provider
+                    if provider is None:
+                        raise KeyringError(f"the {set_name} wrap is enrolled in dual mode with "
+                                           f"{w['outer'].get('provider')}; unseal needs that key provider too")
+                    w = json.loads(bytes(provider.unwrap(w["outer"], kdk_aad(set_name + "/outer", set_id))))
+                kdk = LocalProvider(root_key).unwrap(w, kdk_aad(set_name, set_id))
         except InvalidTag:
             raise KeyringError("reconstructed root key does not open the sealed keyring") from None
+        except KeyProviderError as exc:
+            raise KeyringError(f"key provider could not open the keyring: {exc}") from None
         gen = int(f["generation"])
         try:
             pt = AESGCM(bytes(kdk)).decrypt(unb64(f["nonce"]), bytes(unb64(f["ct"])),
@@ -135,9 +162,59 @@ class Keyring:
         return cls(path, body, kdk, gen, **kw)
 
     def wrap_kdk(self, set_name: str, set_id: str, root_key: bytes) -> dict:
-        nonce = secrets.token_bytes(12)
-        ct = AESGCM(bytes(root_key)).encrypt(nonce, bytes(self._kdk), kdk_aad(set_name, set_id))
-        return {"set_id": set_id, "nonce": b64(nonce), "ct": b64(ct)}
+        from .kms import LocalProvider
+        self._live()
+        return {"set_id": set_id, **LocalProvider(root_key).wrap(self._kdk, kdk_aad(set_name, set_id))}
+
+    def providers(self) -> dict:
+        """Which key providers the sealed file has enrolled (non-secret refs)."""
+        wraps = json.loads(self.path.read_text(encoding="utf-8"))["wraps"]
+        out = {}
+        if "kms" in wraps:
+            out["auto"] = {k: v for k, v in wraps["kms"]["blob"].items() if k in ("provider", "key", "mount", "token")}
+        if "outer" in wraps.get("custody", {}):
+            out["dual"] = {k: v for k, v in wraps["custody"]["outer"].items()
+                           if k in ("provider", "key", "mount", "token")}
+        return out
+
+    def kms_wrap(self, provider) -> dict:
+        """auto mode: a wrap of the KDK that the provider alone can open. It is
+        unwrapped once before it is returned, so a provider that can encrypt but
+        not decrypt (a key policy mistake) is caught before anything is saved."""
+        self._live()
+        set_id = secrets.token_hex(8)
+        aad = kdk_aad("kms", set_id)
+        blob = provider.wrap(self._kdk, aad)
+        check = provider.unwrap(blob, aad)
+        ok = hmac.compare_digest(bytes(check), bytes(self._kdk))
+        _zero(check)
+        if not ok:
+            raise ValueError("key provider round trip failed; nothing was saved")
+        return {"set_id": set_id, "blob": blob}
+
+    @staticmethod
+    def dual_wrap(provider, custody_wrap: dict) -> dict:
+        """dual mode: wrap the custody wrap itself, so the custody path needs the
+        share quorum and the provider. Only at init: if a plain custody wrap had
+        ever been written, a saved copy of it would open the same KDK and bypass
+        the provider."""
+        inner = json.dumps({"nonce": custody_wrap["nonce"], "ct": custody_wrap["ct"]}).encode()
+        aad = kdk_aad("custody/outer", custody_wrap["set_id"])
+        outer = provider.wrap(inner, aad)
+        if bytes(provider.unwrap(outer, aad)) != inner:
+            raise ValueError("key provider round trip failed; nothing was saved")
+        return {"set_id": custody_wrap["set_id"], "outer": outer}
+
+    def enroll_provider(self, provider) -> dict:
+        """Add an auto-unseal wrap to an existing keyring. Dual mode cannot be added
+        later (see dual_wrap); it is an init option."""
+        self._live()
+        wraps = json.loads(self.path.read_text(encoding="utf-8"))["wraps"]
+        if "kms" in wraps or "outer" in wraps["custody"]:
+            raise ValueError(f"a key provider is already enrolled ({self.providers()}); one at a time")
+        wraps["kms"] = self.kms_wrap(provider)
+        self.save(wraps)
+        return {"mode": "auto", **provider.ref()}
 
     def _body(self) -> dict:
         return {"active": self._active,

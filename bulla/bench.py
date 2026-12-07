@@ -1,10 +1,16 @@
-"""Latency measurement on the local machine. Numbers depend on disk and CPU."""
+"""Latency measurement on the local machine. Numbers depend on disk and CPU.
+
+Phase 4 adds concurrent runs (N threads calling tokenize or detokenize on one
+Bulla, which is what the gateway does under load), a 10-record request through
+the policy gate, and cold redaction, all with the ledger's group commit."""
 
 from __future__ import annotations
 
 import platform
+import random
 import statistics
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -12,11 +18,13 @@ import json
 
 from . import hufu, merkle
 from .core import Bulla
+from .detect import luhn_ok
+from .firewall import Firewall, MockLLM
 from .kautilya import Gate, make_request
 
 BENCH_POLICY = {"version": 1, "default": "deny", "rules": [
     {"id": "B1-bench", "effect": "allow", "roles": ["bench"], "tenants": ["demo"], "classes": ["pan"],
-     "purposes": ["bench"], "max_records": 1,
+     "purposes": ["bench"], "max_records": 10,
      "rate": {"window_s": 60, "max_requests": 10 ** 9, "max_records": 10 ** 9}}]}
 
 
@@ -31,7 +39,48 @@ def _line(name: str, xs: list[float]) -> str:
             f"p99={_pct(ms, 99):7.3f} ms  mean={statistics.fmean(ms):7.3f} ms")
 
 
-def run(n: int = 1000, durable: bool = True) -> None:
+def _threaded(fn, items: list, threads: int) -> tuple[list[float], float]:
+    """Run fn over items on `threads` threads; per-call latency and wall time."""
+    lat: list[float] = []
+    lock = threading.Lock()
+    it = iter(items)
+
+    def work():
+        mine = []
+        while True:
+            with lock:
+                x = next(it, None)
+            if x is None:
+                break
+            t0 = time.perf_counter()
+            fn(x)
+            mine.append(time.perf_counter() - t0)
+        with lock:
+            lat.extend(mine)
+
+    ts = [threading.Thread(target=work) for _ in range(threads)]
+    t0 = time.perf_counter()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return lat, time.perf_counter() - t0
+
+
+def _card(rng) -> str:
+    while True:
+        c = "4" + "".join(str(rng.randrange(10)) for _ in range(15))
+        if luhn_ok(c):
+            return c
+
+
+def _text(rng, i: int, k: int) -> str:
+    """k sentences, each with a new card and a new email: 2k new tokens."""
+    return " ".join(f"Customer C-{i}-{j} paid with card {_card(rng)} and wrote from u{i}x{j}@example.com."
+                    for j in range(k))
+
+
+def run(n: int = 1000, durable: bool = True, threads: list[int] | None = (4, 16)) -> None:
     print(f"BULLA bench  n={n}  fsync={'on' if durable else 'off'}  "
           f"python={platform.python_version()}  os={platform.system()} {platform.release()}  "
           f"cpu={platform.processor() or platform.machine()}")
@@ -118,5 +167,51 @@ def run(n: int = 1000, durable: bool = True) -> None:
             print(_line("policy decide", pure) + "   (auth, replay, rules, rate; no ledger write)")
             print(_line("policy decision", logged) + "   (same, plus the KHIPU append)")
             print(f"  policy decisions allowed: {allowed}/{2 * n}")
+
+            # Phase 4: a 10-record request through the gate (decision + 10 detokenize
+            # entries, one group commit), concurrency, and cold redaction.
+            chunks = max(1, len(pans) // 10)
+            reqs = [make_request("bench-1", key, "demo", "bench", pans[(i % chunks) * 10:(i % chunks + 1) * 10])
+                    for i in range(max(10, min(200, n // 10)))]
+            ten = []
+            for r in reqs:
+                t0 = time.perf_counter(); d = gate.detokenize(r)
+                ten.append(time.perf_counter() - t0)
+                assert d.allow and len(d.values) == 10, d.rule
+            print(_line("gate 10 records", ten) + "   (signed request, decision, 10 detokenize, one commit)")
+
+            for th in threads or []:
+                b0 = dict(b.ledger.stats)
+                lat, wall = _threaded(lambda i: b.tokenize(f"5{th:02d}{i:013d}", cls="pan"), list(range(n)), th)
+                print(_line(f"tokenize x{th} thr", lat) + f"   {n / wall:,.0f} ops/s")
+                lat, wall = _threaded(lambda tk: b.detokenize(tk), vt[:n], th)
+                print(_line(f"detokenize x{th} thr", lat) + f"   {n / wall:,.0f} ops/s")
+                db = b.ledger.stats["batches"] - b0["batches"]
+                de = b.ledger.stats["entries"] - b0["entries"]
+                print(f"  group commit x{th}:  {de} entries in {db} fsync batches "
+                      f"(mean {de / max(1, db):.1f} per batch)")
+
+            fw = Firewall(b, upstream=MockLLM())
+            rng = random.Random(5)
+            small = [_text(rng, i, 4) for i in range(min(100, n // 10))]
+            big = [_text(rng, 10 ** 5 + i, 32) for i in range(min(20, max(5, n // 50)))]
+            for name, prompts in ((f"redact cold {len(small[0])} B", small), (f"redact cold {len(big[0])} B", big)):
+                xs = []
+                for t in prompts:
+                    t0 = time.perf_counter(); fw.redact(t, "demo", "bench")
+                    xs.append(time.perf_counter() - t0)
+                k = len(fw.detector.scan(prompts[0]))
+                print(_line(name, xs) + f"   ({k} new values per prompt, one commit)")
+            xs = []
+            for t in small:
+                t0 = time.perf_counter(); fw.redact(t, "demo", "bench")
+                xs.append(time.perf_counter() - t0)
+            print(_line("redact warm", xs) + "   (same prompts again: every value already has a token)")
+            for th in threads or []:
+                prompts = [_text(rng, 2 * 10 ** 5 + th * 1000 + i, 4) for i in range(min(200, n // 5))]
+                lat, wall = _threaded(lambda t: fw.redact(t, "demo", "bench"), prompts, th)
+                print(_line(f"redact cold x{th} thr", lat) + f"   {len(prompts) / wall:,.0f} prompts/s")
+            rep = b.ledger.verify()
+            print(f"  ledger verify after the run: ok={rep.ok} entries={rep.size}")
         finally:
             b.close()
