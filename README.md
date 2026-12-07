@@ -23,9 +23,9 @@ python -m pip install -r requirements.txt   # one dependency: cryptography
 python -m bulla demo                        # 35 steps of attacks against the vault, custody, policy gate and AI firewall
 ```
 
-The last line should be `Overall: every attack in parts A, B, C and D was stopped or detected`. On my Windows laptop the
-whole sequence from a clean clone takes about two minutes, most of it pip downloading `cryptography`; the demo itself
-runs in 10 to 20 seconds. Python 3.10 or newer, no network after the install, no API keys.
+The last line should be `Overall: every attack in parts A, B, C and D was stopped or detected`. In my clean-clone test on a
+Windows laptop the whole block took 92 seconds: 75 for clone, venv and pip (mostly downloading `cryptography`), 17 for
+the demo. Python 3.10 or newer, no network after the install, no API keys.
 
 Then use the CLI yourself:
 
