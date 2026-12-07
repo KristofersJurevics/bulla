@@ -19,9 +19,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -r requirements.txt
-      - name: Unit tests (NIST vectors, round trips, AAD, key versions, 100/100 tamper trials)
-        run: python -m unittest -v
-      - name: Tamper demo (exits non-zero if anything is missed)
+      - name: Unit tests (NIST vectors, AAD, tamper trials, Shamir secrecy, custody attacks, 10k policy fuzz)
+        run: python -m unittest discover -s tests -t . -v
+      - name: Attack demo, parts A and B (exits non-zero if anything is missed)
         run: python -m bulla demo
       - name: Latency on the CI runner (informational)
         run: python -m bulla bench -n 300

@@ -3,30 +3,70 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+
+POLICY = str(Path(__file__).resolve().parent.parent / "examples" / "policy.json")
 
 
-def run(*args, home):
-    return subprocess.run([sys.executable, "-m", "bulla", "--home", home, *args],
-                          capture_output=True, text=True, timeout=120)
+def run(*args, home, shares=(), stdin=None):
+    sh = [a for s in shares for a in ("--share", str(s))]
+    return subprocess.run([sys.executable, "-m", "bulla", "--home", home, *sh, *args],
+                          capture_output=True, text=True, timeout=180, input=stdin)
+
+
+def init(home):
+    r = run("init", home=home)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    return out["custodian_shares"][:3], out
 
 
 class CLITests(unittest.TestCase):
     def test_tokenize_detokenize_verify(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-            r = run("tokenize", "4111111111111111", "--tenant", "acme", home=d)
+            sh, meta = init(d)
+            self.assertEqual(run("caller-add", "support-1", "--role", "support", "--tenant", "acme",
+                                 home=d, shares=sh).returncode, 0)
+            self.assertEqual(run("policy-load", POLICY, home=d, shares=sh).returncode, 0)
+            r = run("tokenize", "4111111111111111", "--tenant", "acme", "--class", "pan", home=d, shares=sh)
             self.assertEqual(r.returncode, 0, r.stderr)
             out = json.loads(r.stdout)
-            r = run("detokenize", out["token"], "--tenant", "acme", home=d)
-            self.assertEqual(json.loads(r.stdout)["value"], "4111111111111111")
-            r = run("verify", "--receipt", json.dumps(out["receipt"]), home=d)
+            r = run("detokenize", out["token"], "--tenant", "acme", "--caller", "support-1",
+                    "--purpose", "refund", home=d, shares=sh)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(json.loads(r.stdout)["values"][out["token"]], "4111111111111111")
+            # verify needs no shares: the public key is enough
+            r = run("verify", "--receipt", json.dumps(out["receipt"]), "--pin", meta["ledger_key_fp"], home=d)
             self.assertEqual(r.returncode, 0, r.stdout)
             self.assertTrue(json.loads(r.stdout)["receipt_ok"])
-            r = run("detokenize", out["token"], "--tenant", "other", home=d)
+            r = run("detokenize", out["token"], "--tenant", "other", "--caller", "support-1",
+                    "--purpose", "refund", home=d, shares=sh)
+            self.assertEqual(r.returncode, 3)
+            self.assertEqual(json.loads(r.stdout)["decision"]["rule"], "SYS-tenant")
+            r = run("verify", "--pin", "0" * 32, home=d)
+            self.assertEqual(r.returncode, 1)
+
+    def test_too_few_shares_and_session(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            sh, _ = init(d)
+            r = run("tokenize", "4111111111111111", home=d, shares=sh[:2])
             self.assertEqual(r.returncode, 2)
+            self.assertIn("QuorumError", r.stderr)
+            r = run("tokenize", "4111111111111111", home=d)
+            self.assertEqual(r.returncode, 2)
+            r = run("unseal", home=d, shares=sh, stdin="tokenize 4111111111111111 --tenant acme\nseal\n")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = [json.loads(l) for l in r.stdout.splitlines()]
+            self.assertTrue(lines[0]["unsealed"])
+            self.assertTrue(lines[1]["token"].startswith("tok_"))
+            self.assertTrue(lines[-1]["sealed"])
+            r = run("verify", home=d)
+            self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_ff1_refuses_small_domain(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-            r = run("tokenize", "12345", "--mode", "ff1", home=d)
+            sh, _ = init(d)
+            r = run("tokenize", "12345", "--mode", "ff1", home=d, shares=sh)
             self.assertEqual(r.returncode, 2)
             self.assertIn("domain", r.stderr)
 
@@ -35,6 +75,8 @@ class CLITests(unittest.TestCase):
             r = run("demo", "--keep", d, home=d)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("all tampering detected", r.stdout)
+            self.assertNotIn("\n  FAIL  ", r.stdout)
+            self.assertIn("every attack in parts A and B was stopped or detected", r.stdout)
 
 
 if __name__ == "__main__":

@@ -9,3 +9,13 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+# Phase 2 custody, caller keys and policy state. Never commit these.
+*.share
+custodians/
+recovery/
+callers/
+*.key
+keyring.sealed
+keyring.tmp
+custody.json
+custody-attempts.jsonl

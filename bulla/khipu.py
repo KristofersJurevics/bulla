@@ -7,10 +7,12 @@ individual counts and the summed totals that a supervisor could re-add:
   * an RFC 6962 Merkle tree over the leaves, for O(log n) inclusion and
     consistency proofs (receipts)
 
-The latest tree head (size, Merkle root, chain head) is MAC'd with a ledger key
-from the keyring and stored next to the log. Someone who can edit the log but
-does not hold the keyring cannot produce a matching head. Phase 6 replaces
-the MAC with signed tree heads co-signed by independent witnesses.
+The latest tree head (size, Merkle root, chain head) is signed with Ed25519 and
+stored next to the log. The signing key lives only in the sealed keyring, which
+takes a custodian quorum to open (hufu.py). Verifying needs only the public key,
+so an auditor can check the log without being able to write a head. Phase 1
+used an HMAC here, which meant anyone able to verify could also forge. Phase 6
+adds independent witnesses that co-sign heads.
 
 Entries never contain plaintext values. They carry a keyed commitment (HMAC)
 to the value so an auditor holding the commitment key can check that a
@@ -27,9 +29,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import merkle
-from .keyring import Keyring
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from .keyring import Keyring, Sealed, public_key_fp
 
 GENESIS = "0" * 64
+HEAD_DOMAIN = b"bulla/khipu/head/v2\n"
 
 
 def _canon(obj: dict) -> bytes:
@@ -51,15 +57,22 @@ class VerifyReport:
 
 
 class Khipu:
-    def __init__(self, path: Path | str, keyring: Keyring, durable: bool = True):
+    def __init__(self, path: Path | str, keyring: Keyring | None = None, durable: bool = True,
+                 public_key: bytes | None = None):
+        """`keyring` is needed to append (it signs heads). Verifying needs only
+        `public_key`, which defaults to the keyring's."""
         self.path = Path(path)
         self.head_path = self.path.with_name(self.path.name + ".head.json")
         self.keyring = keyring
+        self.public_key = public_key if public_key is not None else (
+            keyring.ledger_public_key if keyring is not None else None)
         self.durable = durable
         self.leaves: list[bytes] = []
         self.frontier = merkle.Frontier()
         self.last_chain = GENESIS
         self.commits: dict[tuple[str, str], str] = {}  # (tenant, token) -> tokenize commitment
+        self.classes: dict[tuple[str, str], str] = {}  # (tenant, token) -> token class
+        self.kr_gen = 0  # highest keyring generation the ledger has seen
         self._log = None  # append handle, opened on first write
         self._head = None
         if self.path.exists():
@@ -76,6 +89,9 @@ class Khipu:
 
     # --- append -----------------------------------------------------------
     def append(self, op: str, **fields) -> dict:
+        if self.keyring is None or self.keyring.sealed:
+            # Check before writing: a line without a signed head would look like tampering.
+            raise Sealed("KHIPU is read-only here: appending needs the unsealed keyring")
         body = {"seq": len(self.leaves), "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "op": op, "prev": self.last_chain, **fields}
         lh = merkle.leaf_hash(_canon(body))
@@ -99,15 +115,20 @@ class Khipu:
     def _index(self, e: dict) -> None:
         if e.get("op") == "tokenize" and e.get("commit"):
             self.commits[(e.get("tenant"), e.get("token"))] = e["commit"]
+            self.classes[(e.get("tenant"), e.get("token"))] = e.get("cls", "generic")
+        if isinstance(e.get("kr_gen"), int):
+            self.kr_gen = max(self.kr_gen, e["kr_gen"])
 
     def _head_body(self) -> dict:
         return {"size": self.frontier.size, "root": self.frontier.root().hex(), "chain": self.last_chain}
 
     def _write_head(self) -> None:
         head = self._head_body()
-        head["mac"] = self.keyring.ledger_mac(_canon(head))
+        head["alg"] = "ed25519"
+        head["kid"] = public_key_fp(self.public_key)
+        head["sig"] = self.keyring.sign_head(HEAD_DOMAIN + _canon(head))
         # Rewritten in place. A torn or stale head shows up in verify and can be
-        # rebuilt from the log by someone holding the ledger key.
+        # rebuilt from the log by a custodian quorum (the signing key is sealed).
         self._head.seek(0)
         self._head.write(json.dumps(head).encode())
         self._head.truncate()
@@ -127,7 +148,10 @@ class Khipu:
         return [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
     # --- verification -----------------------------------------------------
-    def verify(self) -> VerifyReport:
+    def verify(self, pinned_fp: str | None = None) -> VerifyReport:
+        """Recheck everything. `pinned_fp` is the ledger key fingerprint an auditor
+        recorded out of band; without it the key comes from the local manifest,
+        which a host-level attacker could swap."""
         t0 = time.perf_counter()
         problems: list[str] = []
         first_bad: int | None = None
@@ -169,19 +193,29 @@ class Khipu:
                 if key in commits and commits[key] != e.get("commit"):
                     bad(i, f"seq {i}: detokenize marked ok but its commitment is missing or differs from the tokenize commitment")
 
+            if i == 0 and e.get("op") == "init" and self.public_key is not None                     and e.get("ledger_key_fp") != public_key_fp(self.public_key):
+                bad(0, "genesis entry names a different ledger key than the one verifying")
+
         root = merkle.root(leaves)
+        if self.public_key is None:
+            bad(None, "no ledger public key to check the tree head against")
+        elif pinned_fp is not None and public_key_fp(self.public_key) != pinned_fp:
+            bad(None, f"ledger key {public_key_fp(self.public_key)} is not the pinned key {pinned_fp}")
         try:
             head = json.loads(self.head_path.read_text(encoding="utf-8"))
-            mac = head.pop("mac")
-            if self.keyring.ledger_mac(_canon(head)) != mac:
-                bad(None, "tree head MAC invalid (head forged or ledger key changed)")
+            sig = bytes.fromhex(head.pop("sig"))
+            if self.public_key is not None:
+                try:
+                    Ed25519PublicKey.from_public_bytes(self.public_key).verify(sig, HEAD_DOMAIN + _canon(head))
+                except InvalidSignature:
+                    bad(None, "tree head signature invalid (head forged or signed by another key)")
             if head.get("size") != len(leaves):
                 bad(min(head.get("size", 0), len(leaves)),
                     f"tree head size {head.get('size')} != ledger size {len(leaves)} (truncation or append)")
             if head.get("root") != root.hex():
-                bad(None, "Merkle root does not match the MAC'd tree head")
+                bad(None, "Merkle root does not match the signed tree head")
             if head.get("chain") != prev:
-                bad(None, "chain head does not match the MAC'd tree head")
+                bad(None, "chain head does not match the signed tree head")
         except FileNotFoundError:
             if leaves:
                 bad(None, "tree head missing")

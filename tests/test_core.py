@@ -65,7 +65,8 @@ class RoundTrip(unittest.TestCase):
         self.b.detokenize(tok, "acme")
         with self.assertRaises(TokenNotFound):
             self.b.detokenize(tok, "globex")
-        ops = [(e["op"], e["outcome"]) for e in self.b.ledger.entries()]
+        # Phase 2: the genesis "init" entry (custody record) comes first.
+        ops = [(e["op"], e["outcome"]) for e in self.b.ledger.entries() if e["op"] != "init"]
         self.assertEqual(ops, [("tokenize", "ok"), ("detokenize", "ok"), ("detokenize", "TokenNotFound")])
         self.assertNotIn("4111111111111111", (self.t.home / "khipu.jsonl").read_text())
 

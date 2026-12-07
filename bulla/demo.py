@@ -1,4 +1,9 @@
-"""End-to-end demo: seal sample data, then tamper with the vault and the ledger."""
+"""End-to-end demo.
+
+Part A (Phase 1): seal sample data, then tamper with the vault and the ledger.
+Part B (Phase 2): attack HUFU custody and the KAUTILYA policy gate, and try to
+rewrite the ledger while holding the sealed keyring file and one custodian share.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ from . import merkle
 from .core import Bulla
 from .khipu import Khipu, _canon, _chain, GENESIS
 from .vault import VaultIntegrityError
+from . import demo_phase2
 
 # Public test values only: card-network test PANs and a reserved example.com address.
 SAMPLES = [
@@ -58,11 +64,17 @@ def run(home: Path | None = None) -> int:
     if home is None:
         tmp = tempfile.TemporaryDirectory(prefix="bulla-demo-")
         home = Path(tmp.name)
-    b = Bulla(home)
+    label = "a temporary directory" if tmp else str(home)
     try:
-        return _run(b, home, "a temporary directory" if tmp else str(home))
+        b, _ = Bulla.init(home / "phase1")
+        try:
+            rc_a = _run(b, home / "phase1", label)
+        finally:
+            b.close()
+        rc_b = demo_phase2.run(home / "phase2")
+        _say(f"\nOverall: {'every attack in parts A and B was stopped or detected' if rc_a == rc_b == 0 else 'SOMETHING WAS MISSED'}")
+        return 0 if rc_a == rc_b == 0 else 1
     finally:
-        b.close()
         if tmp is not None:
             try:
                 tmp.cleanup()
@@ -72,6 +84,7 @@ def run(home: Path | None = None) -> int:
 
 def _run(b: Bulla, home: Path, label: str) -> int:
     _say(f"BULLA demo  (home: {label})")
+    _say("\nPart A: Phase 1 tamper demo (custody 3-of-5 initialized and unsealed first)")
     _say("\n[1] Seal: tokenize sample data (public test PANs, example.com address)")
     issued = []
     for value, mode in SAMPLES:
@@ -136,17 +149,17 @@ def _run(b: Bulla, home: Path, label: str) -> int:
     idx = next(i for i, l in enumerate(lines) if '"outcome": "VaultIntegrityError"' in l)
     lines[idx] = lines[idx].replace('"outcome": "VaultIntegrityError"', '"outcome": "ok"')
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    rep1 = Khipu(path, b.keyring).verify()
+    rep1 = Khipu(path, public_key=b.keyring.ledger_public_key).verify()
     _report(rep1)
 
     _say("\n[6] Same edit, and the attacker recomputes every leaf and chain hash")
     forge_rehash(path)
-    forged = Khipu(path, b.keyring)
+    forged = Khipu(path, public_key=b.keyring.ledger_public_key)
     rep2 = forged.verify()
     _report(rep2)
     receipt_ok = forged.check_receipt(checkpoint)
     _say(f"  auditor's copied tree head (size={checkpoint['size']}) consistent with the forged log: {receipt_ok}")
 
     ok = vault_ok and not rep1.ok and not rep2.ok and not receipt_ok
-    _say(f"\nResult: {'all tampering detected' if ok else 'SOMETHING WAS MISSED'}")
+    _say(f"\nPart A result: {'all tampering detected' if ok else 'SOMETHING WAS MISSED'}")
     return 0 if ok else 1

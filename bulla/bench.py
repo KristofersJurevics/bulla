@@ -8,8 +8,16 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import merkle
+import json
+
+from . import hufu, merkle
 from .core import Bulla
+from .kautilya import Gate, make_request
+
+BENCH_POLICY = {"version": 1, "default": "deny", "rules": [
+    {"id": "B1-bench", "effect": "allow", "roles": ["bench"], "tenants": ["demo"], "classes": ["pan"],
+     "purposes": ["bench"], "max_records": 1,
+     "rate": {"window_s": 60, "max_requests": 10 ** 9, "max_records": 10 ** 9}}]}
 
 
 def _pct(xs: list[float], p: float) -> float:
@@ -27,8 +35,24 @@ def run(n: int = 1000, durable: bool = True) -> None:
     print(f"BULLA bench  n={n}  fsync={'on' if durable else 'off'}  "
           f"python={platform.python_version()}  os={platform.system()} {platform.release()}  "
           f"cpu={platform.processor() or platform.machine()}")
-    with tempfile.TemporaryDirectory(prefix="bulla-bench-") as d:
-        b = Bulla(Path(d), durable=durable)
+    with tempfile.TemporaryDirectory(prefix="bulla-bench-", ignore_cleanup_errors=True) as d:
+        home = Path(d)
+        b, res = Bulla.init(home, durable=durable)
+        b.close()
+        shares = res.custody_shares[:3]
+        core, full = [], []
+        for _ in range(50):
+            t0 = time.perf_counter()
+            kr, _ = hufu.unseal(home, shares)
+            core.append(time.perf_counter() - t0)
+            kr.wipe()
+            t0 = time.perf_counter()
+            b = Bulla.open(home, shares, durable=durable)
+            full.append(time.perf_counter() - t0)
+            b.close()
+        print(_line("unseal 3-of-5", core) + "   (check shares, interpolate, open keyring)")
+        print(_line("unseal + open", full) + "   (plus open vault and ledger, log the unseal)")
+        b = Bulla.open(home, shares, durable=durable)
         try:
             res: dict[str, list[float]] = {k: [] for k in ("tokenize vault", "detokenize vault",
                                                             "tokenize ff1", "detokenize ff1")}
@@ -75,5 +99,24 @@ def run(n: int = 1000, durable: bool = True) -> None:
             t0 = time.perf_counter()
             v, k = b.rotate()
             print(f"  KEK rotation        re-wrapped {k} DEKs to v{v} in {(time.perf_counter() - t0) * 1000:.1f} ms")
+
+            pol = home / "bench-policy.json"
+            pol.write_text(json.dumps(BENCH_POLICY), encoding="utf-8")
+            b.load_policy(pol)
+            key = b.add_caller("bench-1", "bench", "demo")
+            pans = [b.tokenize(f"5555{i:012d}", cls="pan")[0] for i in range(min(n, 200))]
+            gate = Gate(b)
+            reqs = [make_request("bench-1", key, "demo", "bench", [pans[i % len(pans)]]) for i in range(2 * n)]
+            pure, logged = [], []
+            allowed = 0
+            for r in reqs[:n]:
+                t0 = time.perf_counter(); d, _ = gate.decide(r)
+                pure.append(time.perf_counter() - t0); allowed += d.allow
+            for r in reqs[n:]:
+                t0 = time.perf_counter(); d = gate.evaluate(r)
+                logged.append(time.perf_counter() - t0); allowed += d.allow
+            print(_line("policy decide", pure) + "   (auth, replay, rules, rate; no ledger write)")
+            print(_line("policy decision", logged) + "   (same, plus the KHIPU append)")
+            print(f"  policy decisions allowed: {allowed}/{2 * n}")
         finally:
             b.close()
