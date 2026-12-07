@@ -712,7 +712,6 @@ docs/WALKTHROUGH.md
 
 All sample data is public test data: card-network test PANs (4111111111111111, 5555555555554444, 378282246310005), example.com addresses, and in Phase 3 the two SSA-voided SSNs, phone numbers from ranges reserved for fiction, textbook or `TEST`-bank IBANs, AWS's documented example key, and random strings for secrets. No keys, shares or API keys are committed. `.bulla/`, share files, caller key files and the sealed keyring are git-ignored.
 
-MIT licensed.
 
 ## License
 
