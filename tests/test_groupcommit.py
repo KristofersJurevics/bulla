@@ -102,8 +102,13 @@ class GroupCommit(unittest.TestCase):
     def test_deferred_tokens_are_not_on_disk_until_commit(self):
         path = self.b.ledger.path
         before = path.read_bytes().count(b"\n")
+        b_before = self.b.ledger.stats["batches"]
         toks = [self.b.tokenize(f"4111{i:012d}", "acme", defer=True)[0] for i in range(10)]
-        self.assertEqual(path.read_bytes().count(b"\n"), before)
+        # Nothing is fsync'd or acknowledged yet. Python's write buffer can spill
+        # bytes to the OS early (4 KiB on Linux, 8 KiB on Windows); those bytes are
+        # not durable and not acknowledged, so the check is on fsyncs, not file size.
+        self.assertEqual(self.b.ledger.stats["batches"], b_before)
+        self.assertEqual(self.b.ledger.pending, 10)
         self.assertEqual(self.b.vault.staged, 10)
         # staged records are readable in process (the caller has not acknowledged them yet)
         self.assertEqual(self.b.vault.get(toks[0], "acme").token, toks[0])
