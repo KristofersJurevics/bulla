@@ -449,3 +449,7 @@ docs/WALKTHROUGH.md
 All sample data is public test data: card-network test PANs (4111111111111111, 5555555555554444, 378282246310005) and example.com addresses. No keys, shares or API keys are committed. `.bulla/`, share files, caller key files and the sealed keyring are git-ignored.
 
 MIT licensed.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE). I moved from MIT to Apache-2.0 before taking outside contributions: it adds an explicit patent grant, which matters to the companies that would run this.
