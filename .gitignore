@@ -1,0 +1,11 @@
+# Local state: keyring, vault and ledger. Never commit these.
+.bulla/
+*.db
+*.db-wal
+*.db-shm
+khipu.jsonl*
+keyring.json
+__pycache__/
+*.pyc
+.venv/
+venv/
