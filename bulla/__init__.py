@@ -1,3 +1,3 @@
 """BULLA: offline tokenization with a sealed vault and a tamper-evident ledger."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.1"
