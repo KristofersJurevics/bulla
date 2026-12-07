@@ -28,6 +28,16 @@ Checks, in order. The first one that fails decides, and its id goes in the ledge
 
 Every decision (allow or deny) is appended to KHIPU before anything is
 detokenized, and allowed detokenize entries carry the decision's seq.
+
+Phase 3 (AI firewall) adds two optional rule properties and one request field:
+
+  "tools": [...]     The request may carry "tool" (the agent tool the values are
+                     for). An allow rule matches a tool request only if it lists
+                     the tool, and never matches a request without one; an allow
+                     rule without "tools" never matches a tool request. A deny
+                     rule without "tools" applies to every request; with "tools"
+                     it applies only to those tools.
+  "reveal": "full" | "last4"   what an allowed caller gets back (default full).
 """
 
 from __future__ import annotations
@@ -46,6 +56,7 @@ REQ_DOMAIN = b"bulla/kautilya/request/v1\n"
 APPROVE_DOMAIN = b"bulla/kautilya/approve/v1\n"
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WINDOW_S = 120
+REVEALS = ("full", "last4")
 
 
 class PolicyError(ValueError):
@@ -78,7 +89,7 @@ def parse_policy(raw: bytes) -> dict:
     if not isinstance(rules, list) or not rules:
         raise PolicyError("policy needs a non-empty \"rules\" list")
     allowed = {"id", "effect", "description", *_LIST_FIELDS, "hours_utc", "days", "max_records",
-               "two_person_above", "approver_roles", "rate"}
+               "two_person_above", "approver_roles", "rate", "tools", "reveal"}
     ids = set()
     for r in rules:
         rid = r.get("id")
@@ -97,6 +108,11 @@ def parse_policy(raw: bytes) -> dict:
             h = r["hours_utc"]
             if not (isinstance(h, list) and len(h) == 2 and all(isinstance(x, int) and 0 <= x <= 24 for x in h)):
                 raise PolicyError(f"{rid}: hours_utc must be [start, end] with 0..24")
+        if "tools" in r and not (isinstance(r["tools"], list) and r["tools"]
+                                 and all(isinstance(x, str) and x for x in r["tools"])):
+            raise PolicyError(f"{rid}: tools must be a non-empty list of strings")
+        if "reveal" in r and (r["effect"] != "allow" or r["reveal"] not in REVEALS):
+            raise PolicyError(f"{rid}: reveal is for allow rules and must be one of {REVEALS}")
         if "days" in r and not (isinstance(r["days"], list) and set(r["days"]) <= set(DAYS)):
             raise PolicyError(f"{rid}: days must be from {DAYS}")
         if r["effect"] == "allow":
@@ -114,7 +130,10 @@ def parse_policy(raw: bytes) -> dict:
 
 # --- requests (client side) --------------------------------------------------
 def _body(req: dict) -> dict:
-    return {k: req[k] for k in ("v", "caller", "tenant", "purpose", "tokens", "ts", "nonce")}
+    body = {k: req[k] for k in ("v", "caller", "tenant", "purpose", "tokens", "ts", "nonce")}
+    if "tool" in req:
+        body["tool"] = req["tool"]
+    return body
 
 
 def request_digest(req: dict) -> str:
@@ -122,9 +141,11 @@ def request_digest(req: dict) -> str:
 
 
 def make_request(caller: str, key: bytes, tenant: str, purpose: str, tokens: list[str],
-                 ts: float | None = None, nonce: str | None = None) -> dict:
+                 ts: float | None = None, nonce: str | None = None, tool: str | None = None) -> dict:
     req = {"v": 1, "caller": caller, "tenant": tenant, "purpose": purpose, "tokens": list(tokens),
            "ts": int(time.time() if ts is None else ts), "nonce": nonce or secrets.token_hex(16)}
+    if tool is not None:
+        req["tool"] = tool
     req["sig"] = hmac.new(bytes(key), REQ_DOMAIN + _canon(req), hashlib.sha256).hexdigest()
     return req
 
@@ -157,6 +178,8 @@ class Decision:
     records: int = 0
     seq: int | None = None
     values: dict = field(default_factory=dict)
+    reveal: str = "full"
+    cls: str = ""      # set by the AI firewall when it asks per token class
 
     def line(self) -> str:
         return f"{'ALLOW' if self.allow else 'DENY '} rule={self.rule}  ({self.reason})"
@@ -236,6 +259,7 @@ class Gate:
                         and all(isinstance(t, str) for t in body["tokens"])
                         and isinstance(body["ts"], int) and isinstance(body["nonce"], str)
                         and len(body["nonce"]) >= 16 and isinstance(sig, str)
+                        and isinstance(body.get("tool", ""), str)
                         and all(isinstance(body[k], str) for k in ("caller", "tenant", "purpose")))
         except (KeyError, TypeError):
             ok_shape = False
@@ -243,6 +267,9 @@ class Gate:
             return deny("SYS-malformed", "request is missing fields or has wrong types")
         info.update(tenant=body["tenant"], purpose=body["purpose"], nonce=body["nonce"], rts=body["ts"],
                     req=request_digest(req))
+        tool = body.get("tool")
+        if tool is not None:
+            info["tool"] = tool
         caller = self.b.keyring.caller(body["caller"])
         if caller is None:
             return deny("SYS-auth", "unknown caller")
@@ -270,6 +297,13 @@ class Gate:
         info["classes"] = classes
 
         def base_match(r):
+            if r["effect"] == "allow":
+                # allow: tool requests need a rule that names the tool, and tool rules
+                # are for tool requests only
+                if ("tools" in r) != (tool is not None) or (tool is not None and not _match(r["tools"], tool)):
+                    return False
+            elif "tools" in r and (tool is None or not _match(r["tools"], tool)):
+                return False
             return (_match(r["roles"], role) and _match(r["tenants"], tenant)
                     and _match(r["purposes"], body["purpose"]))
 
@@ -304,7 +338,10 @@ class Gate:
                                            f"{used_rec}/{rate['max_records']} records per "
                                            f"{rate['window_s']} s; this asks for {n}", n)
         q.append((now, n))
-        return Decision(True, r["id"], "allowed", n), info
+        reveal = r.get("reveal", "full")
+        if reveal != "full":
+            info["reveal"] = reveal
+        return Decision(True, r["id"], "allowed", n, reveal=reveal), info
 
     def _check_approval(self, req: dict, body: dict, rule: dict) -> tuple[bool, str]:
         ap = req.get("approval")
@@ -336,13 +373,32 @@ class Gate:
 
     def detokenize(self, req: dict) -> Decision:
         """Evaluate, then (on allow) detokenize each token. Per-token failures are
-        reported by exception name; they are already in the ledger."""
+        reported by exception name; they are already in the ledger. A rule with
+        "reveal": "last4" returns masked values; the ledger entry says so."""
         d = self.evaluate(req)
         if d.allow:
+            extra = {"reveal": d.reveal} if d.reveal != "full" else {}
+            if "tool" in req:
+                extra["tool"] = req["tool"]
             for tok in dict.fromkeys(req["tokens"]):
                 try:
-                    d.values[tok], _ = self.b.detokenize(tok, req["tenant"], caller=req["caller"],
-                                                         decision=d.seq)
+                    v, _ = self.b.detokenize(tok, req["tenant"], caller=req["caller"], decision=d.seq, **extra)
+                    d.values[tok] = mask(v, d.reveal)
                 except Exception as exc:  # noqa: BLE001  (logged by core.detokenize)
                     d.values[tok] = {"error": type(exc).__name__}
         return d
+
+
+def mask(value: str, reveal: str) -> str:
+    """full: the value. last4: every character but the last four replaced, separators kept."""
+    if reveal == "full":
+        return value
+    keep = 4
+    out, seen = [], 0
+    for ch in reversed(value):
+        if ch.isalnum():
+            out.append(ch if seen < keep else "*")
+            seen += 1
+        else:
+            out.append(ch)
+    return "".join(reversed(out))

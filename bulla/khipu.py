@@ -72,6 +72,9 @@ class Khipu:
         self.last_chain = GENESIS
         self.commits: dict[tuple[str, str], str] = {}  # (tenant, token) -> tokenize commitment
         self.classes: dict[tuple[str, str], str] = {}  # (tenant, token) -> token class
+        # (tenant, class, alg, commitment) -> first token issued. Lets the AI firewall
+        # give one value the same token across prompts without a plaintext index.
+        self.by_commit: dict[tuple[str, str, str, str], str] = {}
         self.kr_gen = 0  # highest keyring generation the ledger has seen
         self._log = None  # append handle, opened on first write
         self._head = None
@@ -116,6 +119,8 @@ class Khipu:
         if e.get("op") == "tokenize" and e.get("commit"):
             self.commits[(e.get("tenant"), e.get("token"))] = e["commit"]
             self.classes[(e.get("tenant"), e.get("token"))] = e.get("cls", "generic")
+            self.by_commit.setdefault((e.get("tenant"), e.get("cls", "generic"), e.get("alg"), e["commit"]),
+                                      e.get("token"))
         if isinstance(e.get("kr_gen"), int):
             self.kr_gen = max(self.kr_gen, e["kr_gen"])
 

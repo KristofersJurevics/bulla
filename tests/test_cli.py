@@ -70,13 +70,47 @@ class CLITests(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("domain", r.stderr)
 
+    def test_ai_firewall_commands(self):
+        root = Path(__file__).resolve().parent.parent / "examples"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            sh, _ = init(d)
+            for args in (("policy-load", str(root / "ai-policy.json")),
+                         ("firewall-load", str(root / "firewall.json")),
+                         ("caller-add", "care-1", "--role", "care", "--tenant", "acme")):
+                r = run(*args, home=d, shares=sh)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            r = run("redact", "--tenant", "acme", home=d, shares=sh,
+                    stdin="card 4111 1111 1111 1111, mail jdoe@example.com")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertNotIn("4111", out["text"])
+            self.assertEqual([e["type"] for e in out["entities"]], ["PAN", "EMAIL"])
+            doc = Path(d) / "note.txt"
+            doc.write_text("Customer C-5 notes.\n\nLogin email jdoe@example.com.", encoding="utf-8")
+            r = run("ingest", str(doc), "--tenant", "acme", home=d, shares=sh)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = run("ask", "Which customer has login email jdoe@example.com?", "--caller", "care-1",
+                    "--purpose", "customer-reply", "--detokenize", home=d, shares=sh)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["retrieved"], ["note.txt#0"])
+            self.assertIn("jdoe@example.com", out["answer"])
+            self.assertNotIn("jdoe@example.com", (Path(d) / "rag-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(run("verify", home=d).returncode, 0)
+
+    def test_eval_ai_small(self):
+        r = subprocess.run([sys.executable, "-m", "bulla", "eval-ai", "--docs", "40", "--runs", "20"],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("blocked 8/8", r.stdout)
+
     def test_demo_detects_everything(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             r = run("demo", "--keep", d, home=d)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("all tampering detected", r.stdout)
             self.assertNotIn("\n  FAIL  ", r.stdout)
-            self.assertIn("every attack in parts A and B was stopped or detected", r.stdout)
+            self.assertIn("every attack in parts A, B and C was stopped or detected", r.stdout)
 
 
 if __name__ == "__main__":

@@ -79,7 +79,9 @@ class Record:
 class Vault:
     def __init__(self, path: Path | str, keyring: Keyring):
         self.keyring = keyring
-        self.db = sqlite3.connect(str(path))
+        # check_same_thread off for the Phase 3 gateway, which serves requests on
+        # worker threads but runs every vault call under one lock.
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
 

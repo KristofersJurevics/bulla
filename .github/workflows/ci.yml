@@ -19,9 +19,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -r requirements.txt
-      - name: Unit tests (NIST vectors, AAD, tamper trials, Shamir secrecy, custody attacks, 10k policy fuzz)
+      - name: Unit tests (NIST vectors, AAD, tamper trials, Shamir secrecy, custody attacks, 10k policy fuzz, AI firewall)
         run: python -m unittest discover -s tests -t . -v
-      - name: Attack demo, parts A and B (exits non-zero if anything is missed)
+      - name: Attack demo, parts A, B and C (exits non-zero if anything is missed)
         run: python -m bulla demo
+      - name: AI firewall eval (exits non-zero on any standard-form leak or unblocked injection)
+        run: python -m bulla eval-ai --docs 200 --runs 100
       - name: Latency on the CI runner (informational)
         run: python -m bulla bench -n 300

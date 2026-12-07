@@ -98,6 +98,7 @@ class Keyring:
         self._callers = {cid: {"role": c["role"], "tenant": c["tenant"], "key": unb64(c["key"])}
                          for cid, c in body.get("callers", {}).items()}
         self.policy_sha256: str | None = body.get("policy_sha256")
+        self.firewall_sha256: str | None = body.get("firewall_sha256")
         self._signer = Ed25519PrivateKey.from_private_bytes(bytes(self._ledger_sk))
         self._wiped = False
 
@@ -144,7 +145,7 @@ class Keyring:
                 "commit_key": b64(self._commit), "ledger_sk": b64(self._ledger_sk),
                 "callers": {cid: {"role": c["role"], "tenant": c["tenant"], "key": b64(c["key"])}
                             for cid, c in self._callers.items()},
-                "policy_sha256": self.policy_sha256}
+                "policy_sha256": self.policy_sha256, "firewall_sha256": self.firewall_sha256}
 
     def save(self, wraps: dict | None = None) -> None:
         """Re-encrypt the body under the KDK with generation + 1. Wraps are kept."""
@@ -262,4 +263,10 @@ class Keyring:
     def pin_policy(self, sha256_hex: str) -> None:
         self._live()
         self.policy_sha256 = sha256_hex
+        self.save()
+
+    def pin_firewall(self, sha256_hex: str) -> None:
+        """Phase 3: the AI firewall's detection config is pinned like the policy."""
+        self._live()
+        self.firewall_sha256 = sha256_hex
         self.save()

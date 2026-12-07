@@ -123,8 +123,9 @@ class Bulla:
 
     # --- tokenize ---------------------------------------------------------
     def tokenize(self, value: str, tenant: str = "demo", mode: str = "vault",
-                 cls: str = "generic") -> tuple[str, dict]:
-        """`cls` is the token class (pan, email, ...) KAUTILYA policies match on."""
+                 cls: str = "generic", **ctx) -> tuple[str, dict]:
+        """`cls` is the token class (pan, email, ...) KAUTILYA policies match on.
+        `ctx` (for example via=firewall) goes into the ledger entry."""
         kv = self.keyring.active_version
         commit = self.keyring.commitment(tenant, value)
         if mode == "vault":
@@ -139,7 +140,7 @@ class Bulla:
         else:
             raise ValueError(f"unknown mode {mode!r}")
         receipt = self.ledger.append("tokenize", tenant=tenant, token=token, alg=alg, kv=kv,
-                                     cls=cls, commit=commit, outcome="ok")
+                                     cls=cls, commit=commit, outcome="ok", **ctx)
         return token, receipt
 
     # --- detokenize -------------------------------------------------------
@@ -207,5 +208,20 @@ class Bulla:
         (self.home / POLICY_FILE).write_bytes(raw)
         self.keyring.pin_policy(digest)
         self.ledger.append("policy", sha256=digest, rules=[r["id"] for r in pol["rules"]],
+                           kr_gen=self.keyring.generation, outcome="ok")
+        return digest
+
+    def load_firewall_config(self, src: Path | str) -> str:
+        """Phase 3: validate an AI firewall config, copy it into home, pin its
+        SHA-256 in the sealed keyring and log it. Turning a detector off is then
+        a quorum operation that leaves a ledger entry."""
+        import hashlib
+        from .detect import CONFIG_FILE, Detector
+        raw = Path(src).read_bytes()
+        cfg = Detector.parse_config(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        (self.home / CONFIG_FILE).write_bytes(raw)
+        self.keyring.pin_firewall(digest)
+        self.ledger.append("firewall-config", sha256=digest, enabled=sorted(cfg["enabled"]),
                            kr_gen=self.keyring.generation, outcome="ok")
         return digest

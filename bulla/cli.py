@@ -4,6 +4,7 @@ Custody:   init | status | unseal (interactive session) | seal
 Data:      tokenize | detokenize (through KAUTILYA) | verify (public key only)
 Keys:      rotate | retire
 Policy:    caller-add | policy-load
+AI:        firewall-load | redact | ingest | ask | gateway | eval-ai
 Other:     demo | bench
 
 Commands that need keys take --share PATH (repeat it t times) or BULLA_SHARES
@@ -29,8 +30,9 @@ from .keyring import KeyringError, Sealed, UnknownKeyVersion, public_key_fp
 from .khipu import Khipu
 from .vault import TokenNotFound, VaultIntegrityError
 
-NEEDS_KEYS = {"tokenize", "detokenize", "rotate", "retire", "caller-add", "policy-load"}
-SESSION_CMDS = NEEDS_KEYS | {"verify", "status", "seal"}
+NEEDS_KEYS = {"tokenize", "detokenize", "rotate", "retire", "caller-add", "policy-load",
+              "firewall-load", "redact", "ingest", "ask", "gateway"}
+SESSION_CMDS = (NEEDS_KEYS - {"gateway"}) | {"verify", "status", "seal"}
 
 
 def _home(args) -> Path:
@@ -93,6 +95,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("policy-load", help="validate, pin and log a policy file")
     p.add_argument("file")
+
+    p = sub.add_parser("firewall-load", help="validate, pin and log an AI firewall config")
+    p.add_argument("file")
+
+    p = sub.add_parser("redact", help="tokenize sensitive values in text (stdin if no text)")
+    p.add_argument("text", nargs="?")
+    p.add_argument("--tenant", default="demo")
+
+    p = sub.add_parser("ingest", help="tokenize documents, then chunk them into the local RAG index")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--tenant", required=True)
+    p.add_argument("--index", help="index file (default <home>/rag-index.json)")
+
+    p = sub.add_parser("ask", help="RAG question through the firewall (offline mock model by default)")
+    p.add_argument("question")
+    p.add_argument("--caller", required=True)
+    p.add_argument("--purpose", required=True)
+    p.add_argument("--detokenize", action="store_true", help="ask KAUTILYA to reveal tokens in the answer")
+    p.add_argument("--index")
+    p.add_argument("-k", type=int, default=3)
+    p.add_argument("--upstream-url", help="OpenAI-compatible base URL (default: offline mock model)")
+    p.add_argument("--upstream-key-env", help="environment variable holding the upstream API key")
+
+    p = sub.add_parser("gateway", help="run the HTTP gateway until interrupted, then seal")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8088)
+    p.add_argument("--upstream-url", help="OpenAI-compatible base URL (default: offline mock model)")
+    p.add_argument("--upstream-key-env", help="environment variable holding the upstream API key")
+
+    p = sub.add_parser("eval-ai", help="AI firewall evaluation on a synthetic corpus (temp dir, offline)")
+    p.add_argument("--docs", type=int, default=400)
+    p.add_argument("--seed", type=int, default=1177)
+    p.add_argument("--runs", type=int, default=200, help="latency samples for 1 KB prompts")
+    p.add_argument("--json", help="also write the full report here")
 
     p = sub.add_parser("demo", help="run the attack demo in a temp directory")
     p.add_argument("--keep", help="run in this directory and keep it")
@@ -180,6 +216,64 @@ def run_command(args, b: Bulla) -> int:
             _err(str(exc))
             return 2
         print(json.dumps({"policy_sha256": digest}))
+    elif args.cmd in ("firewall-load", "redact", "ingest", "ask", "gateway"):
+        return _ai_command(args, b)
+    return 0
+
+
+def _upstream(args):
+    from .firewall import HTTPUpstream, MockLLM
+    if getattr(args, "upstream_url", None):
+        return HTTPUpstream(args.upstream_url, args.upstream_key_env)
+    return MockLLM()
+
+
+def _ai_command(args, b: Bulla) -> int:
+    from .detect import ConfigError
+    from .firewall import Firewall, FirewallError
+    from . import rag
+    if args.cmd == "firewall-load":
+        try:
+            digest = b.load_firewall_config(args.file)
+        except (OSError, ConfigError) as exc:
+            _err(str(exc))
+            return 2
+        print(json.dumps({"firewall_sha256": digest}))
+        return 0
+    try:
+        fw = Firewall(b, upstream=_upstream(args))
+    except FirewallError as exc:
+        _err(str(exc))
+        return 2
+    if args.cmd == "redact":
+        text = args.text if args.text is not None else sys.stdin.read()
+        r = fw.redact(text, args.tenant, "cli")
+        print(json.dumps({"text": r.text, "entities": [{"type": e["type"], "surface": e["surface"]}
+                                                       for e in r.entities], "new_tokens": r.new_tokens}))
+    elif args.cmd == "ingest":
+        idx = rag.Index(Path(args.index) if args.index else b.home / "rag-index.json")
+        docs = [(Path(f).name, Path(f).read_text(encoding="utf-8")) for f in args.files]
+        print(json.dumps(rag.ingest(fw, idx, docs, args.tenant)))
+    elif args.cmd == "ask":
+        idx = rag.Index(Path(args.index) if args.index else b.home / "rag-index.json")
+        try:
+            r = rag.ask(fw, idx, args.caller, args.purpose, args.question, k=args.k, detokenize=args.detokenize)
+        except FirewallError as exc:
+            _err(str(exc))
+            return 2
+        print(json.dumps({"answer": r["choices"][0]["message"].get("content"), "retrieved": r["retrieved"],
+                          "bulla": r["bulla"]}))
+    elif args.cmd == "gateway":
+        from .gateway import Gateway, make_server
+        srv = make_server(Gateway(fw), args.host, args.port)
+        print(json.dumps({"listening": f"http://{args.host}:{srv.server_address[1]}",
+                          "upstream": fw.upstream.name}), flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
     return 0
 
 
@@ -241,6 +335,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "demo":
         from . import demo
         return demo.run(Path(args.keep) if args.keep else None)
+    if args.cmd == "eval-ai":
+        from . import evalai
+        return evalai.run(args.docs, args.seed, args.runs, args.json)
     if args.cmd == "bench":
         from . import bench
         bench.run(args.n, durable=not args.no_fsync)
