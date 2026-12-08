@@ -34,9 +34,9 @@ python -m bulla init                        # 3-of-5 custody and 4-of-5 recovery
 S="--share .bulla/custodians/custodian-1.share --share .bulla/custodians/custodian-3.share --share .bulla/custodians/custodian-5.share"
 python -m bulla $S caller-add support-1 --role support --tenant acme
 python -m bulla $S policy-load examples/policy.json
-python -m bulla $S tokenize 4111111111111111 --tenant acme --class pan
-python -m bulla $S detokenize tok_... --tenant acme --caller support-1 --purpose refund    # allowed by rule R1
-python -m bulla $S detokenize tok_... --tenant acme --caller support-1 --purpose marketing # denied, exit 3
+TOK=$(python -m bulla $S tokenize 4111111111111111 --tenant acme --class pan --token-only)
+python -m bulla $S detokenize "$TOK" --tenant acme --caller support-1 --purpose refund    # allowed by rule R1
+python -m bulla $S detokenize "$TOK" --tenant acme --caller support-1 --purpose marketing # denied, exit 3
 python -m bulla verify                      # needs no shares: the public key checks the whole ledger
 ```
 

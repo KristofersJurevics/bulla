@@ -10,8 +10,8 @@ python -m bulla verify [--pin FP] [--receipt JSON]     # no shares needed; exit 
 S="--share .bulla/custodians/custodian-1.share --share .bulla/custodians/custodian-3.share --share .bulla/custodians/custodian-5.share"
 python -m bulla $S caller-add support-1 --role support --tenant acme    # writes .bulla/callers/support-1.key
 python -m bulla $S policy-load examples/policy.json
-python -m bulla $S tokenize 4111111111111111 --tenant acme --class pan
-python -m bulla $S detokenize tok_... --tenant acme --caller support-1 --purpose refund
+TOK=$(python -m bulla $S tokenize 4111111111111111 --tenant acme --class pan --token-only)
+python -m bulla $S detokenize "$TOK" --tenant acme --caller support-1 --purpose refund
 python -m bulla $S detokenize tok_a tok_b ... --tenant acme --caller settle-1 --purpose settlement \
     --approver-key .bulla/callers/risk-1.key                             # two-person rule
 python -m bulla $S rotate
@@ -36,6 +36,8 @@ python -m bulla demo
 python -m bulla bench -n 1000 [--no-fsync] [--threads 4 16]
 python -m bulla eval-ai [--docs 400] [--seed 1177] [--runs 200] [--json report.json]
 ```
+
+`tokenize --token-only` prints a single token line (digits with `--mode ff1`); the default remains JSON with a receipt. Both forms acknowledge the same ledger entry before returning.
 
 `BULLA_SHARES` (paths joined with the OS path separator) works instead of repeated `--share`. `BULLA_KMS`, `BULLA_KMS_KEY`, `VAULT_ADDR` or `BAO_ADDR`, `VAULT_TOKEN`, `BULLA_PKCS11_LIB`, `BULLA_PKCS11_TOKEN` and `BULLA_PKCS11_PIN` work instead of the KMS flags; tokens and PINs are read only from the environment. Detokenize exits 0 on allow, 3 on deny. State goes to `./.bulla/`, or to `$BULLA_HOME` or `--home` if set.
 

@@ -46,6 +46,46 @@ class CLITests(unittest.TestCase):
             r = run("verify", "--pin", "0" * 32, home=d)
             self.assertEqual(r.returncode, 1)
 
+    def test_token_only_roundtrip_and_ledger(self):
+        for mode in ("vault", "ff1"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+                sh, meta = init(d)
+                self.assertEqual(run("caller-add", "support-1", "--role", "support", "--tenant", "acme",
+                                     home=d, shares=sh).returncode, 0)
+                self.assertEqual(run("policy-load", POLICY, home=d, shares=sh).returncode, 0)
+                result = run("tokenize", "4111111111111111", "--tenant", "acme", "--class", "pan",
+                             "--mode", mode, "--token-only", home=d, shares=sh)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                token = result.stdout.strip()
+                self.assertEqual(result.stdout, token + "\n")
+                if mode == "vault":
+                    self.assertTrue(token.startswith("tok_"))
+                else:
+                    self.assertTrue(token.isdigit())
+                    self.assertEqual(len(token), 16)
+                # A separate process can verify the acknowledged ledger before detokenization.
+                verified = run("verify", "--pin", meta["ledger_key_fp"], home=d)
+                self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+                self.assertTrue(json.loads(verified.stdout)["ok"])
+                self.assertIn(token, (Path(d) / "khipu.jsonl").read_text())
+                result = run("detokenize", token, "--tenant", "acme", "--caller", "support-1",
+                             "--purpose", "refund", home=d, shares=sh)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["values"][token], "4111111111111111")
+                denied = run("detokenize", token, "--tenant", "other", "--caller", "support-1",
+                             "--purpose", "refund", home=d, shares=sh)
+                self.assertEqual(denied.returncode, 3)
+
+    def test_token_only_preserves_failures(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            sh, _ = init(d)
+            result = run("tokenize", "4111111111111111", "--token-only", home=d, shares=sh[:2])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            result = run("tokenize", "12", "--mode", "ff1", "--token-only", home=d, shares=sh)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+
     def test_too_few_shares_and_session(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             sh, _ = init(d)

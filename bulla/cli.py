@@ -89,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", choices=["vault", "ff1"], default="vault",
                    help="vault = random token (default); ff1 = format-preserving, digits only")
     p.add_argument("--class", dest="cls", default="generic", help="token class for policy (pan, email, ...)")
+    p.add_argument("--token-only", action="store_true", help="print only the token, without the JSON receipt")
 
     p = sub.add_parser("detokenize", help="signed request through the KAUTILYA policy gate")
     p.add_argument("tokens", nargs="+")
@@ -240,7 +241,7 @@ def run_command(args, b: Bulla) -> int:
         except FF1Error as exc:
             _err(str(exc))
             return 2
-        print(json.dumps({"token": token, "receipt": receipt}))
+        print(token if args.token_only else json.dumps({"token": token, "receipt": receipt}))
     elif args.cmd == "detokenize":
         try:
             caller, key = load_key_file(Path(args.key) if args.key else b.home / "callers" / f"{args.caller}.key")
